@@ -6,6 +6,9 @@ pub mod connections;
 pub mod format;
 pub mod gcs;
 mod icon;
-pub mod style;
+pub mod task;
 pub mod transfer;
+mod ui;
 mod view;
+
+pub use ui::run;

@@ -7,22 +7,23 @@ mod fake_gcs;
 use std::path::PathBuf;
 
 use futures::StreamExt;
-use futures::stream::SelectAll;
-use iced::Task;
-use iced_runtime::{Action, task};
+use futures::stream::{BoxStream, SelectAll};
+use rune::TextEdit;
 use serde_json::json;
 
 use crate::app::{Account, App, Loading, Message, Modal, Status};
 use crate::auth::Auth;
 use crate::connections::{self, Store, tests::connection};
 use crate::gcs::{Client, Error};
+use crate::task::Effect;
 use fake_gcs::Fake;
 
 struct Harness {
     app: App,
     base: String,
     fake: Fake,
-    tasks: SelectAll<iced_runtime::futures::BoxStream<Action<Message>>>,
+    tasks: SelectAll<BoxStream<'static, Message>>,
+    effects: Vec<Effect>,
     dir: PathBuf,
     config: PathBuf,
 }
@@ -52,24 +53,23 @@ impl Harness {
             base,
             fake,
             tasks: SelectAll::new(),
+            effects: Vec::new(),
             dir,
             config,
         }
     }
 
     fn send(&mut self, message: Message) {
-        let task: Task<Message> = self.app.update(message);
-        if let Some(stream) = task::into_stream(task) {
-            self.tasks.push(stream);
-        }
+        let task = self.app.update(message);
+        self.effects.extend(task.effects);
+        self.tasks.extend(task.jobs);
     }
 
     /// Handles results until `stop` holds or nothing is left to do.
     async fn run_until(&mut self, stop: impl Fn(&App) -> bool) {
         while !stop(&self.app) {
             match self.tasks.next().await {
-                Some(Action::Output(message)) => self.send(message),
-                Some(_) => {}
+                Some(message) => self.send(message),
                 None => return,
             }
         }
@@ -77,6 +77,48 @@ impl Harness {
 
     async fn settle(&mut self) {
         self.run_until(|_| false).await;
+    }
+
+    /// Selects rows the way Cmd-click does: through the table's own state.
+    fn select(&mut self, names: &[&str]) {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+        // A bare table over the same state type isn't available without a
+        // window, so drive the real view headlessly.
+        let app = std::mem::replace(&mut self.app, App::with_store((empty_store(), None)).0);
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut rt = Runtime::new(app, crate::view::view, (1180.0, 740.0), env);
+        rt.frame(0.0);
+        rt.update(|app, _| app.table.select(names[0]));
+        for (i, name) in names.iter().enumerate().skip(1) {
+            let rows = rt.state.row_count();
+            let from = (0..rows)
+                .find(|r| rt.state.row_name(*r) == names[i - 1])
+                .unwrap();
+            let to = (0..rows).find(|r| rt.state.row_name(*r) == *name).unwrap();
+            assert_eq!(from.abs_diff(to), 1, "only neighbours can be extended to");
+            let key = if to > from { Key::Down } else { Key::Up };
+            rt.frame(i as f64 / 10.0);
+            rt.update(|_, tx| tx.focus("files", false));
+            rt.frame(i as f64 / 10.0 + 0.02);
+            let mods = Mods {
+                shift: true,
+                ..Mods::default()
+            };
+            rt.key(KeyEvent { key, mods });
+            rt.frame(i as f64 / 10.0 + 0.05);
+        }
+        std::mem::swap(&mut self.app, &mut rt.state);
+        assert_eq!(self.app.table.selected_len(), names.len());
+    }
+
+    fn form_bucket(&mut self, name: &str) {
+        match &mut self.app.modal {
+            Some(Modal::Connect(form)) => form.bucket = TextEdit::new(name),
+            _ => panic!("the form should be open"),
+        }
     }
 
     fn statuses(&self) -> Vec<Status> {
@@ -92,17 +134,21 @@ impl Drop for Harness {
     }
 }
 
+fn empty_store() -> Store {
+    Store::load(std::path::Path::new("/nonexistent")).0
+}
+
 #[tokio::test]
 async fn drop_upload_replace() {
     let mut h = Harness::new("upload").await;
     h.fake.put("bkt", "in/f3", "text/plain", "old");
     h.send(Message::Open("bkt".into(), "in/".into()));
     h.settle().await;
-    for i in 0..10 {
-        let path = h.dir.join(format!("f{i}"));
-        std::fs::write(&path, "new").unwrap();
-        h.send(Message::FileDropped(path));
+    let paths: Vec<_> = (0..10).map(|i| h.dir.join(format!("f{i}"))).collect();
+    for path in &paths {
+        std::fs::write(path, "new").unwrap();
     }
+    h.send(Message::FilesDropped(paths));
     h.send(Message::ConfirmDrop);
     h.settle().await;
     let exists = h.statuses().iter().position(|s| *s == Status::Exists);
@@ -126,8 +172,7 @@ async fn download_selection_with_folders() {
     h.fake.put("bkt", "x/other.txt", "text/plain", "o");
     h.send(Message::Open("bkt".into(), "x/".into()));
     h.settle().await;
-    h.send(Message::Toggle("x/a.txt".into(), true));
-    h.send(Message::Toggle("x/sub/".into(), true));
+    h.select(&["x/a.txt", "x/sub/"]);
     // The native folder dialog can't be shown here; answer in its place.
     let plan = h.app.download_plan().unwrap();
     h.send(Message::DownloadInto(Some(h.dir.clone()), Box::new(plan)));
@@ -180,7 +225,10 @@ async fn folder_delete_needs_the_bucket_name() {
     h.send(Message::ConfirmDelete);
     h.settle().await;
     assert!(h.fake.get("bkt", "x/1").is_some(), "not confirmed yet");
-    h.send(Message::DeleteTyped("bkt".into()));
+    match &mut h.app.modal {
+        Some(Modal::Delete(d)) => d.typed = TextEdit::new("bkt"),
+        _ => panic!("the dialog should be open"),
+    }
     h.send(Message::ConfirmDelete);
     h.settle().await;
     assert!(h.app.modal.is_none());
@@ -214,7 +262,7 @@ async fn cdn_links() {
     h.fake.put("cee", "plain", "text/plain", "x");
     h.send(Message::Open("bkt".into(), "img/".into()));
     h.settle().await;
-    h.send(Message::ToggleAll(true));
+    h.select(&["img/a 1.png", "img/b.png"]);
     assert_eq!(
         h.app.selected_links(),
         [
@@ -224,7 +272,7 @@ async fn cdn_links() {
     );
     h.send(Message::Open("cee".into(), String::new()));
     h.settle().await;
-    h.send(Message::ToggleAll(true));
+    h.select(&["plain"]);
     assert!(h.app.selected_links().is_empty());
 }
 
@@ -237,7 +285,7 @@ async fn setup_file_and_keys_are_never_uploaded() {
     let mut updated = connection("bkt", Some("https://new.example.com"));
     updated.label = "Images".into();
     connections::write(&setup, &[updated.clone(), connection("extra", None)]).unwrap();
-    h.send(Message::FileDropped(setup));
+    h.send(Message::FilesDropped(vec![setup]));
     assert!(!matches!(h.app.modal, Some(Modal::Drop { .. })));
     let buckets: Vec<_> = h
         .app
@@ -255,7 +303,7 @@ async fn setup_file_and_keys_are_never_uploaded() {
     std::fs::write(&key, text).unwrap();
     h.send(Message::Open("bkt".into(), String::new()));
     h.settle().await;
-    h.send(Message::FileDropped(key));
+    h.send(Message::FilesDropped(vec![key]));
     h.send(Message::ConfirmDrop);
     h.settle().await;
     assert!(h.app.transfers.is_empty());
@@ -273,10 +321,10 @@ async fn form_reports_mistakes_and_removal_is_local() {
         _ => panic!("the form should be open"),
     };
     h.send(Message::AddBucket);
-    h.send(Message::FormBucket("gs://thing/folder".into()));
+    h.form_bucket("gs://thing/folder");
     h.send(Message::SubmitForm);
     assert!(error(&h.app).contains("bucket name"));
-    h.send(Message::FormBucket("missing-bucket".into()));
+    h.form_bucket("missing-bucket");
     h.send(Message::SubmitForm);
     h.settle().await;
     assert!(error(&h.app).contains("does not exist"));

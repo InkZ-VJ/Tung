@@ -1,7 +1,7 @@
-# bucket-gui
+# Tung
 
 Desktop app for browsing and managing Google Cloud Storage buckets, written in Rust with
-[iced](https://iced.rs) 0.14. People sign in with their Google account through the gcloud CLI. Each
+[Rune](https://github.com/anomalyco/rune). People sign in with their Google account through the gcloud CLI. Each
 bucket can have a CDN address.
 
 ## Give someone access
@@ -29,7 +29,7 @@ Setup files hold bucket names and CDN addresses only, no credentials.
 ## Build
 
 ```sh
-cargo run --release                  # Rust 1.88+; on macOS also: xcode-select --install
+cargo run --release                  # Rust 1.99+; on macOS also: xcode-select --install
 scripts/bundle-macos.sh              # dist/Tung.zip, and replaces /Applications/Tung.app
 INSTALL=0 scripts/bundle-macos.sh    # build only
 UNIVERSAL=1 scripts/bundle-macos.sh  # include Intel Macs
@@ -39,6 +39,19 @@ Installing closes the app if it is running, which cancels transfers. Saved bucke
 
 Without a Developer ID certificate (`SIGN_ID`) and notarization, macOS blocks the app on other Macs
 until the user allows it in System Settings > Privacy & Security.
+
+Rune is pre-release and pinned to one commit in `Cargo.toml`. To update, change `rev` on both Rune lines
+to the same newer commit, then run the tests: its API can change between commits.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Click, Cmd-click, Shift-click, Cmd-A | Select |
+| Double click or Return | Open a folder, preview a file |
+| Right click | Menu for the selection |
+| Cmd-R, Cmd-F, Cmd-Backspace | Refresh, filter, delete |
+| Shift-Cmd-B, Option-Cmd-I | Show or hide the sidebar, the details |
 
 ## Behaviour worth knowing
 
@@ -71,6 +84,9 @@ cargo clippy --all-targets
 # Try it on sample data, without GCP; then open target/demo-setup.json in the app:
 cargo run --example fake_gcs
 STORAGE_EMULATOR_HOST=127.0.0.1:4443 BUCKET_GUI_CONFIG_DIR=target/demo cargo run
+
+# Debug builds can render without a window, and replay input with --script:
+target/debug/bucket-gui --realtime --at 3 --snap out.png --theme dark --size 1180x740
 ```
 
 | File | Contents |
@@ -80,9 +96,11 @@ STORAGE_EMULATOR_HOST=127.0.0.1:4443 BUCKET_GUI_CONFIG_DIR=target/demo cargo run
 | `src/gcs.rs` | JSON API client |
 | `src/transfer.rs` | Upload and download jobs, path mapping |
 | `src/app.rs` | State and update logic |
-| `src/view.rs`, `src/style.rs`, `src/icon.rs` | Rendering |
+| `src/task.rs` | What the logic asks for: background work, dialogs, clipboard |
+| `src/ui.rs` | The Rune window, and running those tasks |
+| `src/view.rs`, `src/icon.rs` | Rendering |
 | `tests/support/fake_gcs.rs` | In-memory GCS used by the tests and the example |
 
-The app icon is `assets/app/icon.svg`; `icon.icns` and `icon-256.png` are rendered from it.
+The app icon is `assets/app/icon.svg`; `icon.icns` is rendered from it.
 
 Icons: [Lucide](https://lucide.dev) (ISC). Font: IBM Plex Sans Thai (OFL). Licences are in `assets/`.

@@ -168,7 +168,7 @@ pub enum Preview {
 
 #[derive(Debug, Clone)]
 pub struct Thumbnail {
-    pub handle: iced::widget::image::Handle,
+    pub pixels: rune::Pixels,
     /// Pixel size of the original.
     pub width: u32,
     pub height: u32,
@@ -690,10 +690,9 @@ fn decode_image(data: &[u8]) -> image::ImageResult<Thumbnail> {
         full
     }
     .into_rgba8();
-    let handle =
-        iced::widget::image::Handle::from_rgba(small.width(), small.height(), small.into_raw());
+    let pixels = rune::Pixels::from_rgba(small.width(), small.height(), small.into_raw());
     Ok(Thumbnail {
-        handle,
+        pixels,
         width,
         height,
     })

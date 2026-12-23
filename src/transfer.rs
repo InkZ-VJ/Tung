@@ -47,7 +47,7 @@ pub enum Event {
 
 /// Runs a job. Dropping the stream cancels it.
 pub fn run(client: Client, job: Job) -> impl Stream<Item = Event> {
-    iced::stream::channel(4, async move |mut tx| {
+    crate::task::channel(4, async move |mut tx| {
         let done = AtomicU64::new(0);
         let progress = |n| done.store(n, Ordering::Relaxed);
         let work = async {

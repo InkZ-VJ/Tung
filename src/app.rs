@@ -4,50 +4,20 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use iced::futures::SinkExt;
-use iced::widget::text_editor;
-use iced::{Subscription, Task, Theme, clipboard, keyboard, system, task, window};
+use rune::{PointerPress, TextEdit};
+use rune_kit::TableState;
+use rune_kit::shell::PaneState;
 
 use crate::auth;
 use crate::connections::{self, Connection, Store};
+use crate::format;
 use crate::gcs::{
     Bucket, Client, DeleteReport, Error, Listing, Object, Outcome, Preview, Thumbnail,
 };
+use futures::SinkExt;
+
+use crate::task::{self, Pick, Task};
 use crate::transfer::{self, Job, Kind};
-use crate::{format, style, view};
-
-pub fn run() -> iced::Result {
-    iced::application(App::new, App::update, view::view)
-        .title(App::title)
-        .theme(App::theme)
-        .subscription(App::subscription)
-        .font(include_bytes!(
-            "../assets/fonts/IBMPlexSansThai_400Regular.ttf"
-        ))
-        .font(include_bytes!(
-            "../assets/fonts/IBMPlexSansThai_500Medium.ttf"
-        ))
-        .font(include_bytes!(
-            "../assets/fonts/IBMPlexSansThai_600SemiBold.ttf"
-        ))
-        .default_font(style::FONT)
-        .window(window::Settings {
-            size: (1240.0, 800.0).into(),
-            min_size: Some((1060.0, 560.0).into()),
-            // Used on Windows and Linux; macOS takes it from the app bundle.
-            icon: window_icon(),
-            exit_on_close_request: false,
-            ..Default::default()
-        })
-        .run()
-}
-
-fn window_icon() -> Option<window::Icon> {
-    let png = include_bytes!("../assets/app/icon-256.png");
-    let picture = image::load_from_memory(png).ok()?.into_rgba8();
-    let (width, height) = picture.dimensions();
-    window::icon::from_rgba(picture.into_raw(), width, height).ok()
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -127,6 +97,7 @@ pub struct Notice {
     pub text: String,
 }
 
+#[allow(clippy::large_enum_variant)] // only ever one of them
 pub enum Modal {
     Delete(DeleteDialog),
     Drop {
@@ -137,7 +108,7 @@ pub enum Modal {
         object: Object,
         body: Loading<PreviewBody>,
     },
-    Quit(window::Id),
+    Quit,
     Connect(ConnectForm),
     Remove {
         bucket: String,
@@ -151,15 +122,16 @@ pub struct ConnectForm {
     id: u64,
     /// Changing a saved bucket, whose name is fixed.
     pub editing: bool,
-    pub bucket: String,
-    pub label: String,
-    pub cdn: String,
+    pub bucket: TextEdit,
+    pub label: TextEdit,
+    pub cdn: TextEdit,
     pub busy: bool,
     pub error: Option<String>,
 }
 
 pub struct PreviewBody {
-    pub content: Option<text_editor::Content>,
+    /// `None` when the file is not text.
+    pub content: Option<String>,
     pub truncated: bool,
 }
 
@@ -171,7 +143,7 @@ pub struct DeleteDialog {
     pub picked: Vec<String>,
     /// Everything that picks expand to.
     pub targets: Loading<Vec<Object>>,
-    pub typed: String,
+    pub typed: TextEdit,
     /// Number processed, once deletion has started.
     pub progress: Option<usize>,
     handle: Option<task::Handle>,
@@ -186,7 +158,7 @@ impl DeleteDialog {
     pub fn can_delete(&self) -> bool {
         matches!(&self.targets, Loading::Ready(t) if !t.is_empty())
             && self.progress.is_none()
-            && (!self.needs_typing() || self.typed.trim() == self.bucket)
+            && (!self.needs_typing() || self.typed.text.trim() == self.bucket)
     }
 }
 
@@ -201,13 +173,19 @@ pub struct App {
     pub(crate) loading_more: bool,
     /// Bucket and prefix of the places where files are hidden.
     folder_views: HashSet<(String, String)>,
-    pub(crate) filter: String,
+    pub(crate) filter: TextEdit,
     /// Server-side name prefix below the current folder.
     pub(crate) search: String,
-    pub(crate) sort: (SortKey, bool),
-    pub(crate) selected: HashSet<String>,
-    pub(crate) focused: Option<String>,
-    /// Preview of the focused object, when it is an image.
+    /// Rows that pass the filter: folders by index, then objects after them.
+    visible: Vec<usize>,
+    /// Sort order and selection.
+    pub(crate) table: TableState,
+    sort: (SortKey, bool),
+    /// Where the context menu is open.
+    pub(crate) menu: Option<PointerPress>,
+    pub(crate) sidebar: PaneState,
+    pub(crate) inspector: PaneState,
+    /// Preview of the selected object, when it is an image.
     pub(crate) thumbnail: Loading<Thumbnail>,
     pub(crate) transfers: BTreeMap<u64, Transfer>,
     queue: VecDeque<u64>,
@@ -215,7 +193,6 @@ pub struct App {
     pub(crate) modal: Option<Modal>,
     pub(crate) notice: Option<Notice>,
     pub(crate) hovering_files: bool,
-    dark: bool,
     /// Bumped whenever an outstanding listing becomes irrelevant.
     epoch: u64,
     next_id: u64,
@@ -223,7 +200,6 @@ pub struct App {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    ThemeMode(iced::theme::Mode),
     Open(String, String),
     BucketInfo(String, Result<Bucket, Error>),
     Refresh,
@@ -235,14 +211,16 @@ pub enum Message {
     LoadMore,
     StopLoading,
     FoldersOnly(bool),
-    Filter(String),
+    FilterChanged,
     SearchPrefix,
     ClearSearch,
-    Sort(SortKey),
-    Focus(String),
-    Unfocus,
-    Toggle(String, bool),
-    ToggleAll(bool),
+    Sort(SortKey, bool),
+    /// The table changed its selection.
+    Selected,
+    /// Double click or Return on a row.
+    Activate(String),
+    OpenMenu(String, PointerPress),
+    CloseMenu,
     ClearSelection,
     Copy(String),
     PickFiles,
@@ -250,7 +228,7 @@ pub enum Message {
     UploadPicked(String, Option<Vec<PathBuf>>),
     UploadPlanned(String, Result<Vec<(PathBuf, String, u64)>, String>),
     FileHover(bool),
-    FileDropped(PathBuf),
+    FilesDropped(Vec<PathBuf>),
     ConfirmDrop,
     DownloadOne(String),
     SaveAs(String, Object, Option<PathBuf>),
@@ -265,13 +243,11 @@ pub enum Message {
     ClearFinished,
     AskDelete(Vec<String>),
     DeleteListed(u64, Result<Vec<Object>, Error>),
-    DeleteTyped(String),
     ConfirmDelete,
     DeleteProgress(u64, usize),
     Deleted(u64, DeleteReport),
     OpenPreview(String),
     PreviewLoaded(String, Result<Preview, Error>),
-    PreviewAction(text_editor::Action),
     ThumbnailLoaded(String, u64, Result<Thumbnail, Error>),
     OpenLink(String),
     CopySelectedLinks,
@@ -281,9 +257,7 @@ pub enum Message {
     SignedIn(Result<(), String>),
     AddBucket,
     EditBucket(String),
-    FormBucket(String),
-    FormLabel(String),
-    FormCdn(String),
+    FormEdited,
     SubmitForm,
     Verified(u64, Box<Connection>, Result<(), Error>),
     AskRemove(String),
@@ -297,8 +271,8 @@ pub enum Message {
     NoticeExpired(u64),
     CloseModal,
     DismissNotice,
-    CloseRequested(window::Id),
-    Quit(window::Id),
+    QuitAnyway,
+    QuitNow,
 }
 
 /// Files with their destinations, and the names that had to be skipped.
@@ -313,11 +287,11 @@ pub struct DownloadPlan {
 }
 
 impl App {
-    pub fn new() -> (Self, Task<Message>) {
+    pub fn new() -> (Self, Task) {
         Self::with_store(Store::load(&Store::default_dir()))
     }
 
-    pub(crate) fn with_store((store, problem): (Store, Option<String>)) -> (Self, Task<Message>) {
+    pub(crate) fn with_store((store, problem): (Store, Option<String>)) -> (Self, Task) {
         let first = store.items.first().map(|c| c.bucket.clone());
         let mut app = Self {
             store,
@@ -329,11 +303,14 @@ impl App {
             listing: Loading::Idle,
             loading_more: false,
             folder_views: HashSet::new(),
-            filter: String::new(),
+            filter: TextEdit::default(),
             search: String::new(),
+            visible: Vec::new(),
+            table: new_table(),
             sort: (SortKey::Name, true),
-            selected: HashSet::new(),
-            focused: None,
+            menu: None,
+            sidebar: PaneState::new(240.0).range(190.0, 360.0),
+            inspector: PaneState::new(300.0).range(260.0, 440.0),
             thumbnail: Loading::Idle,
             transfers: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -341,7 +318,6 @@ impl App {
             modal: None,
             notice: None,
             hovering_files: false,
-            dark: false,
             epoch: 0,
             next_id: 0,
         };
@@ -349,51 +325,14 @@ impl App {
             app.fail(problem);
         }
         let start = Task::batch([
-            system::theme().map(Message::ThemeMode),
             app.load_account(),
             first.map_or_else(Task::none, |b| Task::done(Message::Open(b, String::new()))),
         ]);
         (app, start)
     }
 
-    fn title(&self) -> String {
-        match &self.here {
-            Some(l) => format!("{} · Buckets", l.uri()),
-            None => "Buckets".into(),
-        }
-    }
-
-    fn theme(&self) -> Theme {
-        style::theme(self.dark)
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen_with(|event, _, _| match event {
-            iced::Event::Window(window::Event::FileHovered(_)) => Some(Message::FileHover(true)),
-            iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FileHover(false)),
-            iced::Event::Window(window::Event::FileDropped(path)) => {
-                Some(Message::FileDropped(path))
-            }
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                match key.as_ref() {
-                    keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::CloseModal),
-                    keyboard::Key::Named(keyboard::key::Named::F5) => Some(Message::Refresh),
-                    keyboard::Key::Character("r") if modifiers.command() => Some(Message::Refresh),
-                    _ => None,
-                }
-            }
-            _ => None,
-        });
-        Subscription::batch([
-            events,
-            window::close_requests().map(Message::CloseRequested),
-            system::theme_changes().map(Message::ThemeMode),
-        ])
-    }
-
-    pub fn update(&mut self, message: Message) -> Task<Message> {
+    pub fn update(&mut self, message: Message) -> Task {
         match message {
-            Message::ThemeMode(mode) => self.dark = mode == iced::theme::Mode::Dark,
             Message::Open(bucket, prefix) => return self.open(bucket, prefix),
             Message::BucketInfo(name, result) => {
                 if let Some(here) = &mut self.here
@@ -421,9 +360,9 @@ impl App {
                 {
                     return self.list(Some(token));
                 }
-                // The focused object may have been replaced.
-                if !append && let Some(name) = self.focused.clone() {
-                    return self.focus(name);
+                // The selected object may have been replaced.
+                if !append {
+                    return self.load_thumbnail();
                 }
             }
             Message::LoadMore => {
@@ -449,9 +388,12 @@ impl App {
                     return self.list(None);
                 }
             }
-            Message::Filter(text) => self.filter = text,
+            Message::FilterChanged => {
+                self.refresh_visible();
+                return self.load_thumbnail();
+            }
             Message::SearchPrefix => {
-                self.search = std::mem::take(&mut self.filter);
+                self.search = std::mem::take(&mut self.filter).text.clone();
                 self.reset_rows();
                 return self.list(None);
             }
@@ -460,48 +402,49 @@ impl App {
                 self.reset_rows();
                 return self.list(None);
             }
-            Message::Sort(key) => {
-                self.sort = (key, self.sort.0 != key || !self.sort.1);
+            Message::Sort(key, ascending) => {
+                self.sort = (key, ascending);
                 self.apply_sort();
             }
-            Message::Focus(name) => return self.focus(name),
-            Message::Unfocus => self.focused = None,
-            Message::Toggle(name, on) => {
-                if on {
-                    self.selected.insert(name);
-                } else {
-                    self.selected.remove(&name);
-                }
-            }
-            Message::ClearSelection => self.selected.clear(),
-            Message::ToggleAll(on) => {
-                let visible: Vec<String> = self.visible().map(str::to_owned).collect();
-                for name in visible {
-                    if on {
-                        self.selected.insert(name);
-                    } else {
-                        self.selected.remove(&name);
+            Message::Selected => return self.load_thumbnail(),
+            Message::Activate(name) => {
+                self.menu = None;
+                if name.ends_with('/') {
+                    if let Some(here) = &self.here {
+                        let bucket = here.bucket.clone();
+                        return self.open(bucket, name);
                     }
+                } else if self.object(&name).is_some_and(|o| !o.has_thumbnail()) {
+                    return self.update(Message::OpenPreview(name));
+                } else {
+                    self.inspector.set_open(true);
                 }
             }
+            Message::OpenMenu(name, at) => {
+                self.menu = Some(at);
+                if !self.table.is_selected(&name) {
+                    self.table.select(name);
+                    return self.load_thumbnail();
+                }
+            }
+            Message::CloseMenu => self.menu = None,
+            Message::ClearSelection => self.table.reset_selection(),
             Message::Copy(text) => {
-                return Task::batch([clipboard::write(text), self.toast("Copied to clipboard")]);
+                return Task::batch([Task::copy(text), self.toast("Copied to clipboard")]);
             }
             Message::OpenLink(url) => {
-                if let Err(e) = open::that_detached(&url) {
-                    self.fail(format!("Could not open the browser: {e}"));
-                }
+                return Task::open_url(url);
             }
             Message::CopySelectedLinks => {
                 let links = self.selected_links();
                 if !links.is_empty() {
                     let note = format!("Copied {}", format::count(links.len(), "link"));
-                    let copy = clipboard::write(links.join("\n"));
+                    let copy = Task::copy(links.join("\n"));
                     return Task::batch([copy, self.toast(note)]);
                 }
             }
             Message::ThumbnailLoaded(name, generation, result) => {
-                let current = self.focused.as_deref() == Some(&name)
+                let current = self.focused().is_some_and(|o| o.name == name)
                     && self
                         .object(&name)
                         .is_some_and(|o| o.generation == generation);
@@ -572,16 +515,18 @@ impl App {
                     self.modal = Some(Modal::Connect(ConnectForm {
                         id,
                         editing: true,
-                        bucket: c.bucket.clone(),
-                        label: c.label.clone(),
-                        cdn: c.cdn.clone().unwrap_or_default(),
+                        bucket: TextEdit::new(c.bucket.clone()),
+                        label: TextEdit::new(c.label.clone()),
+                        cdn: TextEdit::new(c.cdn.clone().unwrap_or_default()),
                         ..Default::default()
                     }));
                 }
             }
-            Message::FormBucket(text) => self.edit_form(|f| f.bucket = text),
-            Message::FormLabel(text) => self.edit_form(|f| f.label = text),
-            Message::FormCdn(text) => self.edit_form(|f| f.cdn = text),
+            Message::FormEdited => {
+                if let Some(Modal::Connect(form)) = &mut self.modal {
+                    form.error = None;
+                }
+            }
             Message::SubmitForm => return self.submit_form(),
             Message::Verified(id, connection, result) => {
                 let Some(Modal::Connect(form)) = &mut self.modal else {
@@ -612,12 +557,7 @@ impl App {
                 }
             }
             Message::PickSetup => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .add_filter("Setup file", &["json"])
-                    .pick_file();
-                return Task::perform(dialog, |f| {
-                    Message::SetupPicked(f.map(|f| f.path().to_owned()))
-                });
+                return Task::pick(Pick::File("json"), |f| Message::SetupPicked(first(f)));
             }
             Message::SetupPicked(path) => {
                 if let Some(path) = path {
@@ -650,16 +590,11 @@ impl App {
                 if let Some(Modal::Share(picked)) = &self.modal {
                     let mut items = self.store.items.clone();
                     items.retain(|c| picked.contains(&c.bucket));
-                    let dialog = rfd::AsyncFileDialog::new()
-                        .set_file_name("bucket-setup.json")
-                        .save_file();
-                    return Task::perform(
-                        async move {
-                            let file = dialog.await?;
-                            Some(connections::write(file.path(), &items).map_err(|e| e.to_string()))
-                        },
-                        Message::SetupSaved,
-                    );
+                    return Task::pick(Pick::Save("bucket-setup.json".into()), move |f| {
+                        Message::SetupSaved(first(f).map(|path| {
+                            connections::write(&path, &items).map_err(|e| e.to_string())
+                        }))
+                    });
                 }
             }
             Message::SetupSaved(result) => match result {
@@ -676,23 +611,14 @@ impl App {
                 }
             }
 
-            // The dialogs must be created here, on the main thread, for macOS.
             Message::PickFiles => {
                 if let Some(target) = self.here.as_ref().map(Location::uri) {
-                    let dialog = rfd::AsyncFileDialog::new().pick_files();
-                    return Task::perform(dialog, move |files| {
-                        let paths = files.map(|f| f.iter().map(|f| f.path().to_owned()).collect());
-                        Message::UploadPicked(target.clone(), paths)
-                    });
+                    return Task::pick(Pick::Files, move |f| Message::UploadPicked(target, f));
                 }
             }
             Message::PickFolder => {
                 if let Some(target) = self.here.as_ref().map(Location::uri) {
-                    let dialog = rfd::AsyncFileDialog::new().pick_folder();
-                    return Task::perform(dialog, move |folder| {
-                        let paths = folder.map(|f| vec![f.path().to_owned()]);
-                        Message::UploadPicked(target.clone(), paths)
-                    });
+                    return Task::pick(Pick::Folder, move |f| Message::UploadPicked(target, f));
                 }
             }
             Message::UploadPicked(target, paths) => {
@@ -717,19 +643,17 @@ impl App {
                 _ => {}
             },
             Message::FileHover(on) => self.hovering_files = on,
-            Message::FileDropped(path) => {
+            Message::FilesDropped(paths) => {
                 self.hovering_files = false;
-                if let Some(new) = connections::sniff(&path) {
+                if let [path] = paths.as_slice()
+                    && let Some(new) = connections::sniff(path)
+                {
                     return self.receive(new);
                 }
-                match (&mut self.modal, &self.here) {
-                    // One event arrives per file; collect them in one dialog.
-                    (Some(Modal::Drop { paths, .. }), _) => paths.push(path),
+                match (&self.modal, &self.here) {
                     (None, Some(here)) => {
-                        self.modal = Some(Modal::Drop {
-                            paths: vec![path],
-                            target: here.uri(),
-                        });
+                        let target = here.uri();
+                        self.modal = Some(Modal::Drop { paths, target });
                     }
                     (None, None) => self.fail("Open a bucket before dropping files."),
                     _ => {}
@@ -746,13 +670,8 @@ impl App {
                     let bucket = here.bucket.clone();
                     let object = object.clone();
                     let file = name.rsplit('/').next().unwrap_or(&name);
-                    let dialog = rfd::AsyncFileDialog::new().set_file_name(file).save_file();
-                    return Task::perform(dialog, move |file| {
-                        Message::SaveAs(
-                            bucket.clone(),
-                            object.clone(),
-                            file.map(|f| f.path().to_owned()),
-                        )
+                    return Task::pick(Pick::Save(file.into()), move |f| {
+                        Message::SaveAs(bucket, object, first(f))
                     });
                 }
             }
@@ -769,9 +688,8 @@ impl App {
             }
             Message::DownloadSelected => {
                 if let Some(plan) = self.download_plan().map(Box::new) {
-                    let dialog = rfd::AsyncFileDialog::new().pick_folder();
-                    return Task::perform(dialog, move |dir| {
-                        Message::DownloadInto(dir.map(|d| d.path().to_owned()), plan.clone())
+                    return Task::pick(Pick::Folder, move |dir| {
+                        Message::DownloadInto(first(dir), plan)
                     });
                 }
             }
@@ -803,7 +721,7 @@ impl App {
                     } else if files.is_empty() {
                         self.fail("Nothing to download: the selection holds no files.");
                     }
-                    self.selected.clear();
+                    self.table.reset_selection();
                     let jobs = files.into_iter().map(|(object, dest)| Job {
                         bucket: bucket.clone(),
                         total: object.size,
@@ -847,11 +765,6 @@ impl App {
                     };
                 }
             }
-            Message::DeleteTyped(text) => {
-                if let Some(Modal::Delete(dialog)) = &mut self.modal {
-                    dialog.typed = text;
-                }
-            }
             Message::ConfirmDelete => return self.start_delete(),
             Message::DeleteProgress(id, n) => {
                 if let Some(dialog) = self.delete_dialog(id) {
@@ -863,8 +776,7 @@ impl App {
                     return Task::none();
                 }
                 self.modal = None;
-                self.focused = None;
-                self.selected.clear();
+                self.table.reset_selection();
                 let deleted = format::count(report.deleted, "file");
                 if let Some((name, reason)) = report.failed.first() {
                     self.fail(format!(
@@ -898,7 +810,7 @@ impl App {
                 {
                     *body = match result {
                         Ok(Preview::Text { text, truncated }) => Loading::Ready(PreviewBody {
-                            content: Some(text_editor::Content::with_text(&text)),
+                            content: Some(text),
                             truncated,
                         }),
                         Ok(Preview::Binary) => Loading::Ready(PreviewBody {
@@ -909,19 +821,6 @@ impl App {
                     };
                 }
             }
-            Message::PreviewAction(action) => {
-                // Read-only: selecting and scrolling work, typing doesn't.
-                if !action.is_edit()
-                    && let Some(Modal::Preview {
-                        body: Loading::Ready(body),
-                        ..
-                    }) = &mut self.modal
-                    && let Some(content) = &mut body.content
-                {
-                    content.perform(action);
-                }
-            }
-
             Message::CloseModal => {
                 if let Some(Modal::Delete(dialog)) = self.modal.take()
                     && let Some(n) = dialog.progress
@@ -933,29 +832,33 @@ impl App {
                         "Deletion stopped. At least {} already deleted.",
                         format::count(n, "file")
                     ));
-                    self.selected.clear();
-                    self.focused = None;
+                    self.table.reset_selection();
                     return self.list(None);
                 }
             }
             Message::DismissNotice => self.notice = None,
-            Message::CloseRequested(id) => {
-                let deleting =
-                    matches!(&self.modal, Some(Modal::Delete(d)) if d.progress.is_some());
-                if deleting {
-                    self.fail("A deletion is running. Stop it before quitting.");
-                } else if self.transfers.values().any(|t| t.status.is_active()) {
-                    self.modal = Some(Modal::Quit(id));
-                } else {
-                    return window::close(id);
-                }
+            Message::QuitAnyway => {
+                // Give cancelled downloads a moment to remove their partial files.
+                let _ = self.update(Message::CancelAll);
+                let pause = tokio::time::sleep(Duration::from_millis(300));
+                return Task::perform(pause, |()| Message::QuitNow);
             }
-            Message::Quit(id) => {
-                // Dropping the tasks also removes partial downloads.
-                return Task::done(Message::CancelAll).chain(window::close(id));
-            }
+            Message::QuitNow => return Task::quit(),
         }
         Task::none()
+    }
+
+    /// Whether the app may quit. Asks first when that would cancel work.
+    pub(crate) fn may_quit(&mut self) -> bool {
+        if matches!(&self.modal, Some(Modal::Delete(d)) if d.progress.is_some()) {
+            self.fail("A deletion is running. Stop it before quitting.");
+            return false;
+        }
+        if self.transfers.values().any(|t| t.status.is_active()) {
+            self.modal = Some(Modal::Quit);
+            return false;
+        }
+        true
     }
 
     fn fail(&mut self, text: impl Into<String>) {
@@ -967,7 +870,7 @@ impl App {
     }
 
     /// A confirmation that goes away by itself.
-    fn toast(&mut self, text: impl Into<String>) -> Task<Message> {
+    fn toast(&mut self, text: impl Into<String>) -> Task {
         let id = self.id();
         self.notice = Some(Notice {
             id,
@@ -1011,39 +914,30 @@ impl App {
         self.rows
             .objects
             .iter()
-            .filter(|o| self.selected.contains(&o.name))
+            .filter(|o| self.table.is_selected(&o.name))
             .filter_map(|o| self.cdn_url(&here.bucket, &o.name))
             .collect()
     }
 
     // Connections
 
-    fn load_account(&mut self) -> Task<Message> {
+    fn load_account(&mut self) -> Task {
         self.account = Account::Checking;
         let auth = self.gcs.auth().clone();
         Task::perform(async move { auth.account().await }, Message::AccountLoaded)
     }
 
-    fn edit_form(&mut self, edit: impl FnOnce(&mut ConnectForm)) {
-        if let Some(Modal::Connect(form)) = &mut self.modal
-            && !form.busy
-        {
-            form.error = None;
-            edit(form);
-        }
-    }
-
     /// Checks that the bucket can be opened before anything is saved.
-    fn submit_form(&mut self) -> Task<Message> {
+    fn submit_form(&mut self) -> Task {
         let Some(Modal::Connect(form)) = &mut self.modal else {
             return Task::none();
         };
         if form.busy {
             return Task::none();
         }
-        let checked = connections::parse_bucket(&form.bucket).and_then(|bucket| {
-            let cdn = connections::parse_cdn(&form.cdn)?;
-            let label = form.label.trim().to_owned();
+        let checked = connections::parse_bucket(&form.bucket.text).and_then(|bucket| {
+            let cdn = connections::parse_cdn(&form.cdn.text)?;
+            let label = form.label.text.trim().to_owned();
             Ok(Connection { bucket, label, cdn })
         });
         let connection = match checked {
@@ -1069,7 +963,7 @@ impl App {
     }
 
     /// Saves connections and opens the first of them.
-    fn connect(&mut self, new: Vec<Connection>, note: String) -> Task<Message> {
+    fn connect(&mut self, new: Vec<Connection>, note: String) -> Task {
         let Some(first) = new.first().map(|c| c.bucket.clone()) else {
             self.fail("This setup file has no buckets.");
             return Task::none();
@@ -1084,7 +978,7 @@ impl App {
     }
 
     /// Adds the buckets of a setup file that was opened or dropped.
-    fn receive(&mut self, new: Vec<Connection>) -> Task<Message> {
+    fn receive(&mut self, new: Vec<Connection>) -> Task {
         match &self.modal {
             None | Some(Modal::Connect(ConnectForm { busy: false, .. })) => {
                 let note = format!("Added {}", format::count(new.len(), "bucket"));
@@ -1101,25 +995,69 @@ impl App {
         self.rows.objects.iter().find(|o| o.name == name)
     }
 
-    pub(crate) fn matches_filter(&self, name: &str) -> bool {
-        let prefix = self.here.as_ref().map_or(0, |h| h.prefix.len());
-        let label = name.get(prefix..).unwrap_or(name);
-        self.filter.is_empty() || label.to_lowercase().contains(&self.filter.to_lowercase())
+    /// The selected object, when it is the only thing selected.
+    pub(crate) fn focused(&self) -> Option<&Object> {
+        let mut selected = self.table.selected();
+        match (selected.next(), selected.next()) {
+            (Some(name), None) => self.object(name),
+            _ => None,
+        }
     }
 
-    /// Names of the rows that pass the filter.
-    pub(crate) fn visible(&self) -> impl Iterator<Item = &str> {
-        let folders = self.rows.folders.iter().map(String::as_str);
-        let objects = self.rows.objects.iter().map(|o| o.name.as_str());
-        folders.chain(objects).filter(|n| self.matches_filter(n))
+    fn matches_filter(&self, name: &str) -> bool {
+        let prefix = self.here.as_ref().map_or(0, |h| h.prefix.len());
+        let label = name.get(prefix..).unwrap_or(name);
+        let filter = &self.filter.text;
+        filter.is_empty() || label.to_lowercase().contains(&filter.to_lowercase())
+    }
+
+    /// Applies the filter, and drops rows it hides from the selection.
+    fn refresh_visible(&mut self) {
+        self.visible = (0..self.rows.folders.len() + self.rows.objects.len())
+            .filter(|i| self.matches_filter(self.name_at(*i)))
+            .collect();
+        let shown: HashSet<&str> = self.visible.iter().map(|i| self.name_at(*i)).collect();
+        if self.table.selected().any(|n| !shown.contains(n)) {
+            let keep: Vec<String> = self
+                .table
+                .selected()
+                .filter(|n| shown.contains(n))
+                .map(str::to_owned)
+                .collect();
+            self.table.reset_selection();
+            if let [only] = keep.as_slice() {
+                self.table.select(only.clone());
+            }
+        }
+    }
+
+    fn name_at(&self, index: usize) -> &str {
+        match self.rows.folders.get(index) {
+            Some(folder) => folder,
+            None => &self.rows.objects[index - self.rows.folders.len()].name,
+        }
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.visible.len()
+    }
+
+    pub(crate) fn row_name(&self, row: usize) -> &str {
+        self.name_at(self.visible[row])
+    }
+
+    /// The object in a row, or `None` for a folder.
+    pub(crate) fn row_object(&self, row: usize) -> Option<&Object> {
+        let index = self.visible[row].checked_sub(self.rows.folders.len())?;
+        self.rows.objects.get(index)
     }
 
     pub(crate) fn download_plan(&self) -> Option<DownloadPlan> {
         let here = self.here.as_ref()?;
         let (folders, files): (Vec<_>, Vec<_>) = self
-            .selected
-            .iter()
-            .cloned()
+            .table
+            .selected()
+            .map(str::to_owned)
             .partition(|n| n.ends_with('/'));
         Some(DownloadPlan {
             bucket: here.bucket.clone(),
@@ -1135,12 +1073,12 @@ impl App {
 
     // Browsing
 
-    fn focus(&mut self, name: String) -> Task<Message> {
-        self.focused = Some(name.clone());
+    fn load_thumbnail(&mut self) -> Task {
         self.thumbnail = Loading::Idle;
-        let Some(object) = self.object(&name).filter(|o| o.has_thumbnail()).cloned() else {
+        let Some(object) = self.focused().filter(|o| o.has_thumbnail()).cloned() else {
             return Task::none();
         };
+        let name = object.name.clone();
         let Some((client, bucket)) = self.current() else {
             return Task::none();
         };
@@ -1155,8 +1093,10 @@ impl App {
     fn reset_rows(&mut self) {
         self.epoch += 1;
         self.rows = Rows::default();
-        self.selected.clear();
-        self.focused = None;
+        self.visible.clear();
+        self.menu = None;
+        self.thumbnail = Loading::Idle;
+        self.table.reset_selection();
         self.loading_more = false;
     }
 
@@ -1164,11 +1104,11 @@ impl App {
         self.reset_rows();
         self.here = None;
         self.listing = Loading::Idle;
-        self.filter.clear();
+        self.filter = TextEdit::default();
         self.search.clear();
     }
 
-    fn open(&mut self, bucket: String, prefix: String) -> Task<Message> {
+    fn open(&mut self, bucket: String, prefix: String) -> Task {
         // Keep what is known about the bucket while moving between its folders.
         let known = self
             .here
@@ -1198,7 +1138,7 @@ impl App {
 
     /// Loads the first page, or the page after `token`. Existing rows stay up
     /// until the answer arrives.
-    fn list(&mut self, token: Option<String>) -> Task<Message> {
+    fn list(&mut self, token: Option<String>) -> Task {
         let Some((client, bucket)) = self.current() else {
             return Task::none();
         };
@@ -1246,8 +1186,8 @@ impl App {
             Err(e) if append => return self.fail(format!("Could not load more: {e}")),
             Err(e) => {
                 self.rows = Rows::default();
-                self.selected.clear();
-                self.focused = None;
+                self.visible.clear();
+                self.table.reset_selection();
                 self.listing = Loading::Failed(e);
                 return;
             }
@@ -1264,18 +1204,6 @@ impl App {
         self.rows.next = page.next_page_token;
         self.listing = Loading::Ready(());
         self.apply_sort();
-
-        let names: HashSet<&str> = self
-            .rows
-            .folders
-            .iter()
-            .map(String::as_str)
-            .chain(self.rows.objects.iter().map(|o| o.name.as_str()))
-            .collect();
-        self.selected.retain(|n| names.contains(n.as_str()));
-        if self.focused.as_deref().is_some_and(|f| !names.contains(f)) {
-            self.focused = None;
-        }
     }
 
     fn apply_sort(&mut self) {
@@ -1292,11 +1220,12 @@ impl App {
                 self.rows.folders.reverse();
             }
         }
+        self.refresh_visible();
     }
 
     // Transfers
 
-    fn enqueue(&mut self, jobs: Vec<Job>) -> Task<Message> {
+    fn enqueue(&mut self, jobs: Vec<Job>) -> Task {
         for job in jobs {
             let id = self.id();
             self.queue.push_back(id);
@@ -1313,7 +1242,7 @@ impl App {
         self.pump()
     }
 
-    fn requeue(&mut self, id: u64) -> Task<Message> {
+    fn requeue(&mut self, id: u64) -> Task {
         if let Some(t) = self.transfers.get_mut(&id)
             && !t.status.is_active()
         {
@@ -1324,7 +1253,7 @@ impl App {
         self.pump()
     }
 
-    fn pump(&mut self) -> Task<Message> {
+    fn pump(&mut self) -> Task {
         let mut started = Vec::new();
         while self.running < transfer::CONCURRENCY {
             let Some(id) = self.queue.pop_front() else {
@@ -1371,7 +1300,7 @@ impl App {
         }
     }
 
-    fn transfer_event(&mut self, id: u64, event: transfer::Event) -> Task<Message> {
+    fn transfer_event(&mut self, id: u64, event: transfer::Event) -> Task {
         let Some(t) = self.transfers.get_mut(&id) else {
             return Task::none();
         };
@@ -1429,7 +1358,7 @@ impl App {
         }
     }
 
-    fn ask_delete(&mut self, mut picked: Vec<String>) -> Task<Message> {
+    fn ask_delete(&mut self, mut picked: Vec<String>) -> Task {
         if picked.is_empty() {
             return Task::none();
         }
@@ -1450,7 +1379,7 @@ impl App {
             bucket: bucket.clone(),
             picked,
             targets: Loading::Busy,
-            typed: String::new(),
+            typed: TextEdit::default(),
             progress: None,
             handle: None,
         }));
@@ -1465,7 +1394,7 @@ impl App {
         )
     }
 
-    fn start_delete(&mut self) -> Task<Message> {
+    fn start_delete(&mut self) -> Task {
         let bucket = match &self.modal {
             Some(Modal::Delete(dialog)) => dialog.bucket.clone(),
             _ => return Task::none(),
@@ -1487,7 +1416,7 @@ impl App {
             .map(|o| (o.name.clone(), o.generation))
             .collect();
         let id = dialog.id;
-        let stream = iced::stream::channel(8, async move |mut tx| {
+        let stream = task::channel(8, async move |mut tx| {
             let mut progress = tx.clone();
             let report = client
                 .delete(&bucket, targets, |n| {
@@ -1503,7 +1432,17 @@ impl App {
     }
 }
 
-fn plan_upload(target: String, paths: Vec<PathBuf>) -> Task<Message> {
+fn new_table() -> TableState {
+    let mut table = TableState::new().key("files").multi_select(true);
+    table.set_sort("name", rune_kit::SortDir::Ascending);
+    table
+}
+
+fn first(paths: Option<Vec<PathBuf>>) -> Option<PathBuf> {
+    paths?.into_iter().next()
+}
+
+fn plan_upload(target: String, paths: Vec<PathBuf>) -> Task {
     let prefix = parse_uri(&target).map(|(_, p)| p).unwrap_or_default();
     Task::perform(
         async move {
@@ -1534,11 +1473,6 @@ fn parse_uri(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn window_icon_decodes() {
-        assert!(window_icon().is_some());
-    }
 
     #[test]
     fn parses_uris() {
