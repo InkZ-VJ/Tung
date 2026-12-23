@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f86ff"/>
+      <stop offset="1" stop-color="#1b45b8"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d3e0ff"/>
+    </linearGradient>
+    <clipPath id="card"><rect x="-130" y="-150" width="260" height="380" rx="30"/></clipPath>
+    <!-- Everything above the front lip of the bucket stays visible. -->
+    <clipPath id="above"><path d="M100 100H924V470H742A230 62 0 0 1 282 470H100Z"/></clipPath>
+    <clipPath id="front"><path d="M282 470 L326 752 Q334 806 512 806 Q690 806 698 752 L742 470 A230 62 0 0 1 282 470Z"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <!-- inside of the bucket -->
+  <ellipse cx="512" cy="470" rx="230" ry="62" fill="#12318a" stroke="#d3e0ff" stroke-width="26"/>
+  <!-- picture dropping in -->
+  <g clip-path="url(#above)">
+    <g transform="translate(512 372) rotate(-9)">
+      <rect x="-130" y="-150" width="260" height="380" rx="30" fill="#fff4d6"/>
+      <g clip-path="url(#card)">
+        <circle cx="58" cy="-72" r="34" fill="#ff9d5c"/>
+        <path d="M-150 60 L-50 -50 L40 45 L85 0 L170 90 V260 H-150Z" fill="#2fae84"/>
+      </g>
+    </g>
+  </g>
+  <!-- front of the bucket -->
+  <path d="M282 470 L326 752 Q334 806 512 806 Q690 806 698 752 L742 470 A230 62 0 0 1 282 470Z" fill="url(#body)"/>
+  <path d="M282 470A230 62 0 0 0 742 470" fill="none" stroke="#ffffff" stroke-width="26"/>
+  <path d="M290 590A222 58 0 0 0 734 590" fill="none" stroke="#8fb0ff" stroke-width="22" clip-path="url(#front)"/>
+</svg>

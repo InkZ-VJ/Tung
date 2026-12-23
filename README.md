@@ -1,93 +1,88 @@
 # bucket-gui
 
+Desktop app for browsing and managing Google Cloud Storage buckets, written in Rust with
+[iced](https://iced.rs) 0.14. People sign in with their Google account through the gcloud CLI. Each
+bucket can have a CDN address.
 
+## Give someone access
 
-## Getting started
+They need the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) and a Google account.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+1. Grant access on the bucket. The condition ends it after 90 days; leave it out for permanent access.
+   Conditions need uniform bucket-level access.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+   ```sh
+   BUCKET=my-assets WHO=user:somchai@example.com     # or group:po-team@example.com
+   END=$(date -u -v+90d +%Y-%m-%dT00:00:00Z)               # Linux: date -u -d '+90 days' +...
 
-## Add your files
+   # objectUser: read, upload, replace, delete. Use objectViewer for read-only.
+   gcloud storage buckets add-iam-policy-binding gs://$BUCKET --member=$WHO \
+     --role=roles/storage.objectUser \
+     --condition="title=until-${END%%T*},expression=request.time < timestamp('$END')"
+   ```
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+2. In the app: **Add bucket**, with its CDN address (`cdn.example.com`), then **Create setup file**.
+3. Send the app and the setup file. They click **Sign in with Google** and open the setup file.
 
+Setup files hold bucket names and CDN addresses only, no credentials.
+
+## Build
+
+```sh
+cargo run --release                  # Rust 1.88+; on macOS also: xcode-select --install
+scripts/bundle-macos.sh              # dist/Tung.zip, and replaces /Applications/Tung.app
+INSTALL=0 scripts/bundle-macos.sh    # build only
+UNIVERSAL=1 scripts/bundle-macos.sh  # include Intel Macs
 ```
-cd existing_repo
-git remote add origin https://github.com/InkZ-VJ/Tung.git
-git branch -M main
-git push -uf origin main
+
+Installing closes the app if it is running, which cancels transfers. Saved buckets are kept.
+
+Without a Developer ID certificate (`SIGN_ID`) and notarization, macOS blocks the app on other Macs
+until the user allows it in System Settings > Privacy & Security.
+
+## Behaviour worth knowing
+
+- **Sign-in** runs `gcloud auth login`, which also changes the active account of gcloud in the terminal.
+  gcloud keeps the login; the app keeps access tokens in memory only.
+- **Files holding a service account key** are refused for upload.
+- **The bucket list** is saved in `~/Library/Application Support/bucket-gui/buckets.json` on macOS,
+  `~/.config/bucket-gui` on Linux and `%APPDATA%\bucket-gui` on Windows. Keys saved there by version
+  0.2 are removed at the first start.
+- **CDN links** are the CDN address plus the object name, so the CDN must serve the bucket root at
+  that address. The app does not check that a file is publicly reachable.
+- **Replaced files** keep showing the old version on the CDN until its cache expires.
+- **Nothing is replaced silently.** An existing object or local file is reported, with a Replace button.
+- **Deleting** a folder or several files requires typing the bucket name. Files replaced after the
+  dialog counted them are kept.
+- **Transfers:** 4 at a time, resumable uploads in 8 MiB chunks, crc32c checked both ways (except
+  downloads of `Content-Encoding: gzip` objects, which GCS decompresses).
+- **Listing** loads 500 rows at a time. Sorting and the filter box cover loaded rows only; Enter
+  searches by name prefix on the server (case-sensitive).
+- **Folders only** hides files at the current level and scans it to the end, so folders beyond the first
+  500 rows show up. Each 1,000 entries is one request. It is remembered per folder until you quit.
+- **Selecting an image** up to 10 MiB downloads it for the preview (PNG, JPEG, WebP, GIF).
+
+## Develop
+
+```sh
+cargo test
+cargo clippy --all-targets
+
+# Try it on sample data, without GCP; then open target/demo-setup.json in the app:
+cargo run --example fake_gcs
+STORAGE_EMULATOR_HOST=127.0.0.1:4443 BUCKET_GUI_CONFIG_DIR=target/demo cargo run
 ```
 
-## Integrate with your tools
+| File | Contents |
+| --- | --- |
+| `src/connections.rs` | Saved buckets, setup files, CDN links |
+| `src/auth.rs` | Sign-in and tokens through gcloud |
+| `src/gcs.rs` | JSON API client |
+| `src/transfer.rs` | Upload and download jobs, path mapping |
+| `src/app.rs` | State and update logic |
+| `src/view.rs`, `src/style.rs`, `src/icon.rs` | Rendering |
+| `tests/support/fake_gcs.rs` | In-memory GCS used by the tests and the example |
 
-* [Set up project integrations](https://github.com/InkZ-VJ/Tung/-/settings/integrations)
+The app icon is `assets/app/icon.svg`; `icon.icns` and `icon-256.png` are rendered from it.
 
-## Collaborate with your team
-
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
-
-## Test and Deploy
-
-Use the built-in continuous integration in GitLab.
-
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
-
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Icons: [Lucide](https://lucide.dev) (ISC). Font: IBM Plex Sans Thai (OFL). Licences are in `assets/`.
