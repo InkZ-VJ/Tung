@@ -1,5 +1,7 @@
 # Tung
 
+*Tung* (ถัง) is Thai for bucket.
+
 Desktop app for browsing and managing buckets on Google Cloud, Amazon S3 and S3 compatible servers
 (MinIO, Cloudflare R2, ...), written in Rust with [Rune](https://github.com/anomalyco/rune). People sign in with
 their Google account through the gcloud CLI, or use an AWS profile. Each bucket can have a CDN address.

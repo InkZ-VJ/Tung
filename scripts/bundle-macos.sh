@@ -98,11 +98,5 @@ fi
 rm -rf "$installed"
 mv "$incoming" "$installed"
 
-# The app was called Buckets before; don't leave that copy next to this one.
-old=$app_dir/Tung.app
-if grep -q "$id" "$old/Contents/Info.plist" 2>/dev/null; then
-  rm -rf "$old"
-  echo "Removed $old"
-fi
 echo "Installed $installed ($version)"
 open "$installed"
