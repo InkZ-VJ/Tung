@@ -6,6 +6,15 @@ Desktop app for browsing and managing buckets on Google Cloud, Amazon S3 and S3 
 (MinIO, Cloudflare R2, ...), written in Rust with [Rune](https://github.com/anomalyco/rune). People sign in with
 their Google account through the gcloud CLI, or use an AWS profile. Each bucket can have a CDN address.
 
+## Install
+
+```sh
+brew install --cask inkz-vj/tap/tung
+```
+
+The app is not notarized, so the first time it opens macOS asks whether to trust it. If it is
+blocked, allow it in System Settings > Privacy & Security.
+
 ## Give someone access: Google Cloud
 
 They need the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) and a Google account.
@@ -68,6 +77,7 @@ cargo run --release                  # Rust 1.99+; on macOS also: xcode-select -
 scripts/bundle-macos.sh              # dist/Tung.zip, and replaces /Applications/Tung.app
 INSTALL=0 scripts/bundle-macos.sh    # build only
 UNIVERSAL=1 scripts/bundle-macos.sh  # include Intel Macs
+scripts/release.sh                   # GitHub release of the Cargo.toml version, and the Homebrew cask
 ```
 
 Installing closes the app if it is running, which cancels transfers. Saved buckets are kept.
