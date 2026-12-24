@@ -3,6 +3,9 @@
 #[path = "../tests/support/fake_gcs.rs"]
 #[allow(dead_code)]
 mod fake_gcs;
+#[path = "../tests/support/fake_s3.rs"]
+#[allow(dead_code)]
+mod fake_s3;
 
 use std::path::PathBuf;
 
@@ -13,8 +16,10 @@ use serde_json::json;
 
 use crate::app::{Account, App, Loading, Message, Modal, Status};
 use crate::auth::Auth;
-use crate::connections::{self, Store, tests::connection};
-use crate::gcs::{Client, Error};
+use crate::aws::Profiles;
+use crate::connections::{self, Provider, Store, tests::connection};
+use crate::gcs::Client;
+use crate::storage::Error;
 use crate::task::Effect;
 use fake_gcs::Fake;
 
@@ -393,4 +398,96 @@ async fn folders_only_finds_folders_behind_many_files() {
     h.send(Message::FoldersOnly(false));
     h.settle().await;
     assert_eq!(h.app.rows.objects.len(), 500);
+}
+
+/// A bucket on S3 with the name of one on Google Cloud, added in the form.
+#[cfg(unix)]
+#[tokio::test]
+async fn s3_next_to_google() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new("s3").await;
+    let s3 = fake_s3::Fake::default();
+    s3.put("x/1", "1");
+    s3.put("x/2", "2");
+    h.fake.put("bkt", "x/1", "text/plain", "on google");
+    let endpoint = s3.serve().await;
+    std::fs::create_dir_all(&h.config).unwrap();
+    let cli = h.config.join("aws");
+    let script = r#"#!/bin/sh
+cd "$(dirname "$0")"
+case "$1" in
+  sso) touch login ;;
+  configure) [ -f login ] || { echo "Error loading SSO Token" >&2; exit 255; }
+    echo '{"AccessKeyId":"i","SecretAccessKey":"s"}' ;;
+esac
+"#;
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let files = [h.config.join("aws-config"), h.config.join("aws-keys")];
+    std::fs::write(&files[0], "[profile shop]\nsso_session = main\n").unwrap();
+    std::fs::write(
+        &files[1],
+        "[default]\naws_access_key_id=a\naws_secret_access_key=b\n",
+    )
+    .unwrap();
+    let [config, keys] = files;
+    h.app.s3 = crate::s3::Service::new(Profiles::with_files(config, keys, cli));
+
+    h.send(Message::AddBucket);
+    h.send(Message::PickProvider(Provider::S3));
+    h.form_bucket("bkt");
+    h.send(Message::SubmitForm);
+    match &mut h.app.modal {
+        Some(Modal::Connect(form)) => {
+            assert!(form.error.as_ref().unwrap().contains("endpoint"));
+            assert_eq!(form.profiles, ["default", "shop"]);
+            form.endpoint = TextEdit::new(endpoint.clone());
+        }
+        _ => panic!("the form should be open"),
+    }
+    h.send(Message::SubmitForm);
+    h.settle().await;
+    let id = format!("{endpoint}/bkt");
+    assert_eq!(h.app.here.as_ref().unwrap().uri(), "s3://bkt/");
+    assert_eq!(h.app.store.items.len(), 3, "both are kept");
+    assert_eq!(h.app.rows.folders, ["x/"]);
+
+    let file = h.dir.join("new");
+    std::fs::write(&file, "new").unwrap();
+    h.send(Message::FilesDropped(vec![file]));
+    h.send(Message::ConfirmDrop);
+    h.settle().await;
+    assert_eq!(h.statuses(), [Status::Done]);
+    assert_eq!(
+        h.app.transfers.values().next().unwrap().job.target(),
+        "s3://bkt/new"
+    );
+    assert!(s3.get("new").is_some() && h.fake.get("bkt", "new").is_none());
+
+    h.send(Message::AskDelete(vec!["x/".into()]));
+    h.settle().await;
+    match &mut h.app.modal {
+        Some(Modal::Delete(d)) => d.typed = TextEdit::new("bkt"),
+        _ => panic!("the dialog should be open"),
+    }
+    h.send(Message::ConfirmDelete);
+    h.settle().await;
+    assert!(s3.get("x/1").is_none() && s3.get("x/2").is_none());
+    assert!(h.fake.get("bkt", "x/1").is_some(), "Google is untouched");
+
+    // Another profile, whose sign-in has ended.
+    let mut changed = h.app.store.get(&id).unwrap().clone();
+    changed.profile = Some("shop".into());
+    h.app.store.upsert(vec![changed]).unwrap();
+    h.send(Message::Open(id.clone(), String::new()));
+    h.settle().await;
+    let expired = Error::AwsLogin("shop".into());
+    assert!(matches!(&h.app.listing, Loading::Failed(e) if *e == expired));
+    h.send(Message::AwsSignIn("shop".into()));
+    h.settle().await;
+    assert!(matches!(h.app.listing, Loading::Ready(())) && h.app.aws_login.is_none());
+
+    h.send(Message::AskRemove(id));
+    h.send(Message::RemoveBucket);
+    assert!(h.app.store.get("bkt").is_some() && h.app.store.items.len() == 2);
 }

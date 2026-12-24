@@ -1,9 +1,9 @@
 [package]
 name = "bucket-gui"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Desktop browser for Google Cloud Storage buckets"
+description = "Desktop browser for Google Cloud Storage and S3 buckets"
 publish = false
 
 [dependencies]
@@ -11,13 +11,16 @@ base64 = "0.22"
 bytes = "1"
 crc32c = "0.6"
 futures = "0.3"
+hmac = "0.13"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 percent-encoding = "2"
+quick-xml = { version = "0.43", features = ["overlapped-lists", "serialize"] }
 reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", default-features = false, features = ["menu", "shell-layout", "table"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]

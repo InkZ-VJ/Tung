@@ -33,7 +33,11 @@ impl Auth {
     }
 
     pub fn gcloud() -> Self {
-        Self::with_binary(find_gcloud())
+        Self::with_binary(find_binary(if cfg!(windows) {
+            "gcloud.cmd"
+        } else {
+            "gcloud"
+        }))
     }
 
     pub fn with_binary(path: PathBuf) -> Self {
@@ -92,41 +96,47 @@ impl Auth {
     async fn run(&self, args: &[&str]) -> Result<String, String> {
         let gcloud = self.gcloud.as_ref().ok_or("no gcloud")?;
         let mut command = Command::new(gcloud);
-        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let output = command.output().await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MISSING.to_owned()
-            } else {
-                format!("Could not run gcloud: {e}")
-            }
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
-            return Err(if stderr.is_empty() {
-                format!("gcloud failed ({})", output.status)
-            } else {
-                stderr.to_owned()
-            });
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        command.args(args);
+        output(command, "gcloud", MISSING).await
     }
 }
 
+/// What a command line tool prints, or why it failed.
+pub(crate) async fn output(
+    mut command: Command,
+    name: &str,
+    missing: &str,
+) -> Result<String, String> {
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let output = command.output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            missing.to_owned()
+        } else {
+            format!("Could not run {name}: {e}")
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        return Err(if stderr.is_empty() {
+            format!("{name} failed ({})", output.status)
+        } else {
+            stderr.to_owned()
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Whether the command line tool itself was not found.
 pub fn is_missing(error: &str) -> bool {
-    error == MISSING
+    error.contains("is not installed on this computer")
 }
 
 /// Apps started from Finder don't inherit the shell's PATH, so look in the
 /// usual install locations as well.
-fn find_gcloud() -> PathBuf {
-    let name = if cfg!(windows) {
-        "gcloud.cmd"
-    } else {
-        "gcloud"
-    };
+pub(crate) fn find_binary(name: &str) -> PathBuf {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -148,7 +158,9 @@ fn find_gcloud() -> PathBuf {
     if cfg!(windows) {
         for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(base) = std::env::var_os(var) {
-                dirs.push(PathBuf::from(base).join("Google/Cloud SDK/google-cloud-sdk/bin"));
+                let base = PathBuf::from(base);
+                dirs.push(base.join("Google/Cloud SDK/google-cloud-sdk/bin"));
+                dirs.push(base.join("Amazon/AWSCLIV2"));
             }
         }
     }

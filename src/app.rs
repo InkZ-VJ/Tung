@@ -9,11 +9,13 @@ use rune_kit::TableState;
 use rune_kit::shell::PaneState;
 
 use crate::auth;
-use crate::connections::{self, Connection, Store};
+use crate::aws::Profiles;
+use crate::connections::{self, Connection, Provider, Store};
 use crate::format;
-use crate::gcs::{
+use crate::storage::{
     Bucket, Client, DeleteReport, Error, Listing, Object, Outcome, Preview, Thumbnail,
 };
+use crate::{gcs, s3};
 use futures::SinkExt;
 
 use crate::task::{self, Pick, Task};
@@ -46,8 +48,12 @@ pub enum Loading<T> {
     Failed(Error),
 }
 
+#[derive(Debug, Clone)]
 pub struct Location {
+    /// The connection's id.
     pub bucket: String,
+    /// `gs://bucket`
+    pub root: String,
     /// Empty, or ends with `/`.
     pub prefix: String,
     /// Unknown when the account may list objects but not read the bucket.
@@ -56,7 +62,7 @@ pub struct Location {
 
 impl Location {
     pub fn uri(&self) -> String {
-        format!("gs://{}/{}", self.bucket, self.prefix)
+        format!("{}/{}", self.root, self.prefix)
     }
 }
 
@@ -102,7 +108,7 @@ pub enum Modal {
     Delete(DeleteDialog),
     Drop {
         paths: Vec<PathBuf>,
-        target: String,
+        target: Location,
     },
     Preview {
         object: Object,
@@ -120,9 +126,15 @@ pub enum Modal {
 #[derive(Default)]
 pub struct ConnectForm {
     id: u64,
-    /// Changing a saved bucket, whose name is fixed.
-    pub editing: bool,
+    /// The saved bucket being changed. Where it is stays fixed.
+    pub editing: Option<String>,
+    pub provider: Provider,
     pub bucket: TextEdit,
+    pub endpoint: TextEdit,
+    pub region: TextEdit,
+    pub profile: TextEdit,
+    /// AWS profiles on this computer.
+    pub profiles: Vec<String>,
     pub label: TextEdit,
     pub cdn: TextEdit,
     pub busy: bool,
@@ -138,7 +150,10 @@ pub struct PreviewBody {
 pub struct DeleteDialog {
     /// Lets late answers for a dialog that was closed be ignored.
     id: u64,
+    /// The connection's id.
+    connection: String,
     pub bucket: String,
+    pub root: String,
     /// What the user picked: object names and folder prefixes.
     pub picked: Vec<String>,
     /// Everything that picks expand to.
@@ -164,9 +179,12 @@ impl DeleteDialog {
 
 pub struct App {
     pub(crate) store: Store,
-    pub(crate) gcs: Client,
+    pub(crate) gcs: gcs::Client,
+    pub(crate) s3: s3::Service,
     pub(crate) account: Account,
     login: Option<task::Handle>,
+    /// A profile whose `aws sso login` waits for the browser.
+    pub(crate) aws_login: Option<(String, task::Handle)>,
     pub(crate) here: Option<Location>,
     pub(crate) rows: Rows,
     pub(crate) listing: Loading<()>,
@@ -225,8 +243,8 @@ pub enum Message {
     Copy(String),
     PickFiles,
     PickFolder,
-    UploadPicked(String, Option<Vec<PathBuf>>),
-    UploadPlanned(String, Result<Vec<(PathBuf, String, u64)>, String>),
+    UploadPicked(Location, Option<Vec<PathBuf>>),
+    UploadPlanned(Location, Result<Vec<(PathBuf, String, u64)>, String>),
     FileHover(bool),
     FilesDropped(Vec<PathBuf>),
     ConfirmDrop,
@@ -248,14 +266,19 @@ pub enum Message {
     Deleted(u64, DeleteReport),
     OpenPreview(String),
     PreviewLoaded(String, Result<Preview, Error>),
-    ThumbnailLoaded(String, u64, Result<Thumbnail, Error>),
+    ThumbnailLoaded(Box<Object>, Result<Thumbnail, Error>),
     OpenLink(String),
     CopySelectedLinks,
     AccountLoaded(Result<Option<String>, String>),
     SignIn,
     CancelSignIn,
     SignedIn(Result<(), String>),
+    /// Renew the AWS sign-in of a profile.
+    AwsSignIn(String),
+    CancelAwsSignIn,
+    AwsSignedIn(Result<(), String>),
     AddBucket,
+    PickProvider(Provider),
     EditBucket(String),
     FormEdited,
     SubmitForm,
@@ -292,12 +315,14 @@ impl App {
     }
 
     pub(crate) fn with_store((store, problem): (Store, Option<String>)) -> (Self, Task) {
-        let first = store.items.first().map(|c| c.bucket.clone());
+        let first = store.items.first().map(Connection::id);
         let mut app = Self {
             store,
-            gcs: Client::new(),
+            gcs: gcs::Client::new(),
+            s3: s3::Service::new(Profiles::new()),
             account: Account::Checking,
             login: None,
+            aws_login: None,
             here: None,
             rows: Rows::default(),
             listing: Loading::Idle,
@@ -443,11 +468,8 @@ impl App {
                     return Task::batch([copy, self.toast(note)]);
                 }
             }
-            Message::ThumbnailLoaded(name, generation, result) => {
-                let current = self.focused().is_some_and(|o| o.name == name)
-                    && self
-                        .object(&name)
-                        .is_some_and(|o| o.generation == generation);
+            Message::ThumbnailLoaded(object, result) => {
+                let current = self.focused().is_some_and(|o| o.same_version(&object));
                 if current {
                     self.thumbnail = match result {
                         Ok(t) => Loading::Ready(t),
@@ -502,22 +524,65 @@ impl App {
                 return account;
             }
 
+            Message::AwsSignIn(profile) => {
+                if self.aws_login.is_none() {
+                    let (profiles, name) = (self.s3.profiles.clone(), profile.clone());
+                    let login = async move { profiles.login(&name).await };
+                    let (task, handle) = Task::perform(login, Message::AwsSignedIn).abortable();
+                    self.aws_login = Some((profile, handle));
+                    return task;
+                }
+            }
+            Message::CancelAwsSignIn => {
+                if let Some((_, handle)) = self.aws_login.take() {
+                    handle.abort();
+                }
+            }
+            Message::AwsSignedIn(result) => {
+                if self.aws_login.take().is_none() {
+                    return Task::none(); // cancelled just before it finished
+                }
+                if let Err(e) = result {
+                    self.fail(format!("The AWS sign-in did not finish: {e}"));
+                } else if let Some(here) = &self.here {
+                    let (bucket, prefix) = (here.bucket.clone(), here.prefix.clone());
+                    return self.open(bucket, prefix);
+                }
+            }
+
             Message::AddBucket => {
                 let id = self.id();
                 self.modal = Some(Modal::Connect(ConnectForm {
                     id,
+                    profiles: self.s3.profiles.names(),
                     ..Default::default()
                 }));
             }
+            Message::PickProvider(provider) => {
+                if let Some(Modal::Connect(form)) = &mut self.modal
+                    && !form.busy
+                    && form.editing.is_none()
+                {
+                    form.provider = provider;
+                    form.error = None;
+                }
+            }
             Message::EditBucket(bucket) => {
                 let id = self.id();
+                let profiles = self.s3.profiles.names();
                 if let Some(c) = self.store.get(&bucket) {
+                    let text = |t: &Option<String>| TextEdit::new(t.clone().unwrap_or_default());
                     self.modal = Some(Modal::Connect(ConnectForm {
                         id,
-                        editing: true,
+                        editing: Some(bucket.clone()),
+                        provider: c.provider,
                         bucket: TextEdit::new(c.bucket.clone()),
                         label: TextEdit::new(c.label.clone()),
-                        cdn: TextEdit::new(c.cdn.clone().unwrap_or_default()),
+                        cdn: text(&c.cdn),
+                        endpoint: text(&c.endpoint),
+                        region: text(&c.region),
+                        profile: text(&c.profile),
+                        profiles,
                         ..Default::default()
                     }));
                 }
@@ -546,6 +611,7 @@ impl App {
             Message::AskRemove(bucket) => self.modal = Some(Modal::Remove { bucket }),
             Message::RemoveBucket => {
                 if let Some(Modal::Remove { bucket }) = self.modal.take() {
+                    let name = self.store.get(&bucket).map(|c| c.bucket.clone());
                     if let Err(e) = self.store.remove(&bucket) {
                         self.fail(e);
                         return Task::none();
@@ -553,7 +619,7 @@ impl App {
                     if self.here.as_ref().is_some_and(|h| h.bucket == bucket) {
                         self.leave();
                     }
-                    return self.toast(format!("Removed {bucket} from this app"));
+                    return self.toast(format!("Removed {} from this app", name.unwrap_or(bucket)));
                 }
             }
             Message::PickSetup => {
@@ -574,7 +640,7 @@ impl App {
                 }
             }
             Message::AskShare => {
-                let all = self.store.items.iter().map(|c| c.bucket.clone());
+                let all = self.store.items.iter().map(Connection::id);
                 self.modal = Some(Modal::Share(all.collect()));
             }
             Message::ShareToggle(bucket, on) => {
@@ -589,7 +655,7 @@ impl App {
             Message::SaveSetup => {
                 if let Some(Modal::Share(picked)) = &self.modal {
                     let mut items = self.store.items.clone();
-                    items.retain(|c| picked.contains(&c.bucket));
+                    items.retain(|c| picked.contains(&c.id()));
                     return Task::pick(Pick::Save("bucket-setup.json".into()), move |f| {
                         Message::SetupSaved(first(f).map(|path| {
                             connections::write(&path, &items).map_err(|e| e.to_string())
@@ -612,12 +678,12 @@ impl App {
             }
 
             Message::PickFiles => {
-                if let Some(target) = self.here.as_ref().map(Location::uri) {
+                if let Some(target) = self.here.clone() {
                     return Task::pick(Pick::Files, move |f| Message::UploadPicked(target, f));
                 }
             }
             Message::PickFolder => {
-                if let Some(target) = self.here.as_ref().map(Location::uri) {
+                if let Some(target) = self.here.clone() {
                     return Task::pick(Pick::Folder, move |f| Message::UploadPicked(target, f));
                 }
             }
@@ -626,21 +692,21 @@ impl App {
                     return plan_upload(target, paths);
                 }
             }
-            Message::UploadPlanned(target, result) => match (result, parse_uri(&target)) {
-                (Ok(files), Some((bucket, _))) => {
+            Message::UploadPlanned(target, result) => match result {
+                Ok(files) => {
                     if files.is_empty() {
                         self.fail("Nothing to upload: no regular files found.");
                     }
                     let jobs = files.into_iter().map(|(source, name, total)| Job {
-                        bucket: bucket.clone(),
+                        bucket: target.bucket.clone(),
+                        root: target.root.clone(),
                         kind: Kind::Upload { source, name },
                         total,
                         overwrite: false,
                     });
                     return self.enqueue(jobs.collect());
                 }
-                (Err(e), _) => self.fail(format!("Could not read the files to upload: {e}")),
-                _ => {}
+                Err(e) => self.fail(format!("Could not read the files to upload: {e}")),
             },
             Message::FileHover(on) => self.hovering_files = on,
             Message::FilesDropped(paths) => {
@@ -652,7 +718,7 @@ impl App {
                 }
                 match (&self.modal, &self.here) {
                     (None, Some(here)) => {
-                        let target = here.uri();
+                        let target = here.clone();
                         self.modal = Some(Modal::Drop { paths, target });
                     }
                     (None, None) => self.fail("Open a bucket before dropping files."),
@@ -678,6 +744,7 @@ impl App {
             Message::SaveAs(bucket, object, dest) => {
                 if let Some(dest) = dest {
                     return self.enqueue(vec![Job {
+                        root: self.root(&bucket),
                         bucket,
                         total: object.size,
                         kind: Kind::Download { object, dest },
@@ -702,7 +769,7 @@ impl App {
                         async move {
                             let mut objects = plan.objects;
                             for folder in &plan.folders {
-                                objects.extend(client.list_all(&plan.bucket, folder).await?);
+                                objects.extend(client.list_all(folder).await?);
                             }
                             Ok(transfer::plan_downloads(objects, &plan.prefix, &dir))
                         },
@@ -722,7 +789,9 @@ impl App {
                         self.fail("Nothing to download: the selection holds no files.");
                     }
                     self.table.reset_selection();
+                    let root = self.root(&bucket);
                     let jobs = files.into_iter().map(|(object, dest)| Job {
+                        root: root.clone(),
                         bucket: bucket.clone(),
                         total: object.size,
                         kind: Kind::Download { object, dest },
@@ -791,17 +860,15 @@ impl App {
             }
 
             Message::OpenPreview(name) => {
-                if let (Some((client, bucket)), Some(object)) =
-                    (self.current(), self.object(&name).cloned())
+                if let (Some(client), Some(object)) = (self.current(), self.object(&name).cloned())
                 {
                     self.modal = Some(Modal::Preview {
                         object: object.clone(),
                         body: Loading::Busy,
                     });
-                    return Task::perform(
-                        async move { client.preview(&bucket, &object).await },
-                        move |r| Message::PreviewLoaded(name.clone(), r),
-                    );
+                    return Task::perform(async move { client.preview(&object).await }, move |r| {
+                        Message::PreviewLoaded(name.clone(), r)
+                    });
                 }
             }
             Message::PreviewLoaded(name, result) => {
@@ -887,19 +954,43 @@ impl App {
         self.next_id
     }
 
-    /// The client, if the bucket is still in the list.
+    /// A client for the bucket, if it is still in the list.
     fn client(&mut self, bucket: &str) -> Option<Client> {
-        if self.store.get(bucket).is_some() {
-            return Some(self.gcs.clone());
+        if let Some(connection) = self.store.get(bucket) {
+            return Some(self.connect_to(connection));
         }
         self.fail(format!("{bucket} is no longer in the list."));
         None
     }
 
-    /// Client and name of the open bucket.
-    fn current(&mut self) -> Option<(Client, String)> {
+    fn connect_to(&self, connection: &Connection) -> Client {
+        match connection.provider {
+            Provider::Gcp => Client::Gcs(self.gcs.clone(), connection.bucket.clone()),
+            Provider::Aws | Provider::S3 => Client::S3(self.s3.client(connection)),
+        }
+    }
+
+    /// Client of the open bucket.
+    fn current(&mut self) -> Option<Client> {
         let bucket = self.here.as_ref()?.bucket.clone();
-        Some((self.client(&bucket)?, bucket))
+        self.client(&bucket)
+    }
+
+    /// Connection of the open bucket.
+    pub(crate) fn connection(&self) -> Option<&Connection> {
+        self.store.get(&self.here.as_ref()?.bucket)
+    }
+
+    fn root(&self, bucket: &str) -> String {
+        self.store
+            .get(bucket)
+            .map_or_else(String::new, Connection::root)
+    }
+
+    /// Whether any bucket needs the Google sign-in.
+    pub(crate) fn uses_google(&self) -> bool {
+        let mut items = self.store.items.iter();
+        items.any(|c| c.provider == Provider::Gcp)
     }
 
     pub(crate) fn cdn_url(&self, bucket: &str, object: &str) -> Option<String> {
@@ -935,11 +1026,16 @@ impl App {
         if form.busy {
             return Task::none();
         }
-        let checked = connections::parse_bucket(&form.bucket.text).and_then(|bucket| {
-            let cdn = connections::parse_cdn(&form.cdn.text)?;
-            let label = form.label.text.trim().to_owned();
-            Ok(Connection { bucket, label, cdn })
-        });
+        let checked = Connection {
+            provider: form.provider,
+            bucket: form.bucket.text.clone(),
+            label: form.label.text.clone(),
+            cdn: Some(form.cdn.text.clone()),
+            endpoint: Some(form.endpoint.text.clone()),
+            region: Some(form.region.text.clone()),
+            profile: Some(form.profile.text.clone()),
+        }
+        .normalised();
         let connection = match checked {
             Ok(ok) => ok,
             Err(e) => {
@@ -947,24 +1043,23 @@ impl App {
                 return Task::none();
             }
         };
-        if !form.editing && self.store.get(&connection.bucket).is_some() {
+        if form.editing.is_none() && self.store.get(&connection.id()).is_some() {
             form.error = Some("This bucket is already in the list. Change it there.".into());
             return Task::none();
         }
         form.error = None;
         form.busy = true;
         let id = form.id;
-        let bucket = connection.bucket.clone();
-        let client = self.gcs.clone();
+        let client = self.connect_to(&connection);
         Task::perform(
-            async move { client.list(&bucket, "", None, false).await.map(|_| ()) },
+            async move { client.list("", None).await.map(|_| ()) },
             move |r| Message::Verified(id, Box::new(connection.clone()), r),
         )
     }
 
     /// Saves connections and opens the first of them.
     fn connect(&mut self, new: Vec<Connection>, note: String) -> Task {
-        let Some(first) = new.first().map(|c| c.bucket.clone()) else {
+        let Some(first) = new.first().map(Connection::id) else {
             self.fail("This setup file has no buckets.");
             return Task::none();
         };
@@ -1078,15 +1173,13 @@ impl App {
         let Some(object) = self.focused().filter(|o| o.has_thumbnail()).cloned() else {
             return Task::none();
         };
-        let name = object.name.clone();
-        let Some((client, bucket)) = self.current() else {
+        let Some(client) = self.current() else {
             return Task::none();
         };
         self.thumbnail = Loading::Busy;
-        let generation = object.generation;
         Task::perform(
-            async move { client.thumbnail(&bucket, &object).await },
-            move |r| Message::ThumbnailLoaded(name.clone(), generation, r),
+            async move { (client.thumbnail(&object).await, object) },
+            |(r, object)| Message::ThumbnailLoaded(Box::new(object), r),
         )
     }
 
@@ -1121,14 +1214,14 @@ impl App {
         };
         let info = if known.is_none() {
             let name = bucket.clone();
-            Task::perform(
-                async move { (client.bucket(&name).await, name) },
-                |(r, n)| Message::BucketInfo(n, r),
-            )
+            Task::perform(async move { (client.bucket().await, name) }, |(r, n)| {
+                Message::BucketInfo(n, r)
+            })
         } else {
             Task::none()
         };
         self.here = Some(Location {
+            root: self.root(&bucket),
             bucket,
             prefix,
             info: known,
@@ -1139,7 +1232,7 @@ impl App {
     /// Loads the first page, or the page after `token`. Existing rows stay up
     /// until the answer arrives.
     fn list(&mut self, token: Option<String>) -> Task {
-        let Some((client, bucket)) = self.current() else {
+        let Some(client) = self.current() else {
             return Task::none();
         };
         let folder = self.here.as_ref().map_or("", |h| h.prefix.as_str());
@@ -1156,9 +1249,9 @@ impl App {
             async move {
                 let token = token.as_deref();
                 if folders_only {
-                    client.list_folders(&bucket, &prefix, token).await
+                    client.list_folders(&prefix, token).await
                 } else {
-                    client.list(&bucket, &prefix, token, false).await
+                    client.list(&prefix, token).await
                 }
             },
             move |result| Message::Listed {
@@ -1362,7 +1455,10 @@ impl App {
         if picked.is_empty() {
             return Task::none();
         }
-        let Some((client, bucket)) = self.current() else {
+        let Some(client) = self.current() else {
+            return Task::none();
+        };
+        let Some(connection) = self.connection().cloned() else {
             return Task::none();
         };
         picked.sort();
@@ -1376,7 +1472,9 @@ impl App {
         let id = self.id();
         self.modal = Some(Modal::Delete(DeleteDialog {
             id,
-            bucket: bucket.clone(),
+            connection: connection.id(),
+            bucket: connection.bucket.clone(),
+            root: connection.root(),
             picked,
             targets: Loading::Busy,
             typed: TextEdit::default(),
@@ -1386,7 +1484,7 @@ impl App {
         Task::perform(
             async move {
                 for folder in folders {
-                    objects.extend(client.list_all(&bucket, &folder).await?);
+                    objects.extend(client.list_all(&folder).await?);
                 }
                 Ok(objects)
             },
@@ -1396,7 +1494,7 @@ impl App {
 
     fn start_delete(&mut self) -> Task {
         let bucket = match &self.modal {
-            Some(Modal::Delete(dialog)) => dialog.bucket.clone(),
+            Some(Modal::Delete(dialog)) => dialog.connection.clone(),
             _ => return Task::none(),
         };
         let Some(client) = self.client(&bucket) else {
@@ -1411,15 +1509,12 @@ impl App {
         let Loading::Ready(objects) = &dialog.targets else {
             return Task::none();
         };
-        let targets = objects
-            .iter()
-            .map(|o| (o.name.clone(), o.generation))
-            .collect();
+        let targets = objects.clone();
         let id = dialog.id;
         let stream = task::channel(8, async move |mut tx| {
             let mut progress = tx.clone();
             let report = client
-                .delete(&bucket, targets, |n| {
+                .delete(targets, |n| {
                     let _ = progress.try_send(Message::DeleteProgress(id, n));
                 })
                 .await;
@@ -1442,8 +1537,8 @@ fn first(paths: Option<Vec<PathBuf>>) -> Option<PathBuf> {
     paths?.into_iter().next()
 }
 
-fn plan_upload(target: String, paths: Vec<PathBuf>) -> Task {
-    let prefix = parse_uri(&target).map(|(_, p)| p).unwrap_or_default();
+fn plan_upload(target: Location, paths: Vec<PathBuf>) -> Task {
+    let prefix = target.prefix.clone();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || transfer::plan_uploads(&paths, &prefix))
@@ -1453,32 +1548,4 @@ fn plan_upload(target: String, paths: Vec<PathBuf>) -> Task {
         },
         move |r| Message::UploadPlanned(target.clone(), r),
     )
-}
-
-/// `gs://bucket/some/folder` or just `bucket`, to a bucket and folder prefix.
-fn parse_uri(text: &str) -> Option<(String, String)> {
-    let text = text.trim();
-    let text = text.strip_prefix("gs://").unwrap_or(text);
-    let (bucket, prefix) = text.split_once('/').unwrap_or((text, ""));
-    if bucket.is_empty() {
-        return None;
-    }
-    let mut prefix = prefix.to_owned();
-    if !prefix.is_empty() && !prefix.ends_with('/') {
-        prefix.push('/');
-    }
-    Some((bucket.to_owned(), prefix))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_uris() {
-        let ok = |b: &str, p: &str| Some((b.to_owned(), p.to_owned()));
-        assert_eq!(parse_uri("gs://b/x/y"), ok("b", "x/y/"));
-        assert_eq!(parse_uri(" b "), ok("b", ""));
-        assert_eq!(parse_uri("gs://"), None);
-    }
 }

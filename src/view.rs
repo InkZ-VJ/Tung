@@ -4,18 +4,18 @@ use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Tx, col, color::hex, el, icon
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
     Button, ButtonVariant, Cell, Checkbox, ControlSize, Dialog, Field, IconButton,
-    IconButtonVariant, Kit, MenuItem, PaletteSeed, Progress, SortDir, Spinner, Table, TableColumn,
-    TextInput, Toast, ToastRegion, context_menu,
+    IconButtonVariant, Kit, MenuItem, PaletteSeed, Progress, SegmentedControl, SortDir, Spinner,
+    Table, TableColumn, TextInput, Toast, ToastRegion, context_menu,
 };
 
 use crate::app::{
     Account, App, ConnectForm, DeleteDialog, Loading, Message, Modal, SortKey, Status, Transfer,
 };
-use crate::connections::{self, Connection};
-use crate::gcs::{Error, Object};
+use crate::connections::{self, Connection, Provider};
+use crate::storage::{Error, Object};
 use crate::transfer::Kind;
 use crate::ui::send;
-use crate::{auth, format, icon};
+use crate::{auth, aws, format, icon};
 
 const MAX_TRANSFER_ROWS: usize = 100;
 
@@ -199,7 +199,7 @@ fn drop_hint(app: &App, k: &Kit) -> El {
 
 fn welcome(app: &App, k: &Kit) -> El {
     let ready = matches!(app.account, Account::SignedIn(_));
-    let mut content = col()
+    let content = col()
         .items_center()
         .gap(16.0)
         .child(
@@ -210,20 +210,15 @@ fn welcome(app: &App, k: &Kit) -> El {
         .child(
             body(
                 k,
-                if ready {
-                    "Open the setup file you were sent, or drop it on this window. \
-                     Your buckets appear right away."
-                } else {
-                    "Sign in with your Google work account to start."
-                },
+                "Open the setup file you were sent, or drop it on this window. \
+                 Your buckets appear right away.",
             )
             .color(k.c.text_muted)
             .align(Align::Center)
             .wrap()
             .max_w(420.0),
-        );
-    if ready {
-        content = content.child(
+        )
+        .child(
             row()
                 .gap(8.0)
                 .child(primary(
@@ -234,12 +229,18 @@ fn welcome(app: &App, k: &Kit) -> El {
                 ))
                 .child(action(k, &icon::PLUS, "Add a bucket", Message::AddBucket)),
         );
+    let mut google = col().w(260.0).items_center().gap(8.0).pt(12.0);
+    if !ready {
+        google = google.child(muted(
+            k,
+            "Buckets on Google Cloud also need you to sign in.",
+        ));
     }
     col()
         .w_full()
         .h_full()
         .window_drag()
-        .child(centered(content.child(account(app, k))))
+        .child(centered(content.child(google.child(account(app, k)))))
 }
 
 /// Who is signed in, or what to do about it.
@@ -275,6 +276,10 @@ fn account(app: &App, k: &Kit) -> El {
             }
             content
         }
+        // The first step is another one while there are no buckets.
+        Account::SignedOut if app.store.items.is_empty() => {
+            action(k, &icon::KEY, "Sign in with Google", Message::SignIn)
+        }
         Account::SignedOut => primary(k, Some(&icon::KEY), "Sign in with Google", Message::SignIn),
         Account::SigningIn => stacked(
             "Finish the sign-in in your browser.",
@@ -284,7 +289,7 @@ fn account(app: &App, k: &Kit) -> El {
                 .key("cancel-sign-in"),
         ),
         Account::Missing => stacked(
-            "Google Cloud CLI is needed to sign in. Install it, then restart this app.",
+            "Signing in to Google needs the Google Cloud CLI. Install it, then restart this app.",
             action(
                 k,
                 &icon::EXTERNAL,
@@ -366,28 +371,34 @@ fn sidebar(app: &App, k: &Kit) -> El {
     };
     let mut list = Sidebar::new().label("Buckets").row_gap(2.0);
     for c in &app.store.items {
-        let active = current == Some(&c.bucket);
+        let id = c.id();
+        let active = current == Some(id.as_str());
         let detail = match &c.cdn {
             Some(cdn) => cdn.split_once("://").map_or(cdn.as_str(), |(_, host)| host),
             None if c.label.is_empty() => "No CDN address",
             None => &c.bucket,
         };
+        let detail = match c.provider {
+            Provider::Gcp => detail.to_owned(),
+            Provider::Aws | Provider::S3 => format!("S3 · {detail}"),
+        };
         let mut line = SidebarRow::new(c.title())
             .subtitle(detail)
             .height(44.0)
             .selected(active)
-            .on_select(on(Message::Open(c.bucket.clone(), String::new())));
+            .on_select(on(Message::Open(id.clone(), String::new())));
         if active {
             line = line.trailing(icon_button(
                 k,
                 &icon::SETTINGS,
                 "Bucket settings",
-                Message::EditBucket(c.bucket.clone()),
+                Message::EditBucket(id.clone()),
             ));
         }
-        list = list.child(line.build(k).key(format!("bucket-{}", c.bucket)));
+        list = list.child(line.build(k).key(format!("bucket-{id}")));
     }
-    list.footer(command(&icon::PLUS, "Add bucket", Message::AddBucket))
+    let list = list
+        .footer(command(&icon::PLUS, "Add bucket", Message::AddBucket))
         .footer(command(
             &icon::IMPORT,
             "Open setup file",
@@ -397,8 +408,11 @@ fn sidebar(app: &App, k: &Kit) -> El {
             &icon::SHARE,
             "Create setup file",
             Message::AskShare,
-        ))
-        .footer(el().w_full().h(1.0).fill(k.c.border_muted))
+        ));
+    if !app.uses_google() {
+        return list.build(k);
+    }
+    list.footer(el().w_full().h(1.0).fill(k.c.border_muted))
         .footer(col().w_full().px(8.0).py(6.0).child(account(app, k)))
         .build(k)
 }
@@ -549,23 +563,38 @@ fn nothing_here(app: &App, k: &Kit) -> El {
 }
 
 fn failure(app: &App, k: &Kit, error: &Error) -> El {
-    let sign_in = matches!(error, Error::Auth(_) | Error::Api { status: 401, .. })
+    let on_s3 = app.connection().filter(|c| c.provider != Provider::Gcp);
+    let sign_in = on_s3.is_none()
+        && matches!(error, Error::Auth(_) | Error::Api { status: 401, .. })
         && app.account != Account::Missing;
-    let advice = match error {
-        _ if sign_in => "Sign in with Google to continue. Your last sign-in may have expired.",
-        Error::Api { status: 403, .. } => {
+    let advice: Cow<str> = match (error, on_s3) {
+        _ if sign_in => {
+            "Sign in with Google to continue. Your last sign-in may have expired.".into()
+        }
+        (Error::AwsLogin(_), _) if app.aws_login.is_some() => {
+            "Finish the sign-in in your browser.".into()
+        }
+        (Error::AwsLogin(_), _) => "Sign in with AWS to continue.".into(),
+        (Error::Api { status: 403, .. }, Some(c)) => format!(
+            "The access key in the AWS profile “{}” was refused. Check the key, or ask an \
+             admin for access to the bucket.",
+            c.profile()
+        )
+        .into(),
+        (Error::Api { status: 403, .. }, None) => {
             "Your Google account isn't allowed to do this. Ask an admin for access to the \
              bucket, or sign in with another account."
+                .into()
         }
-        Error::Network(_) => "Check your internet connection.",
-        _ => "",
+        (Error::Network(_), _) => "Check your internet connection.".into(),
+        _ => "".into(),
     };
     let mut content = col()
         .max_w(460.0)
         .gap(10.0)
         .child(heading(k, "This folder could not be opened"));
     if !advice.is_empty() {
-        content = content.child(body(k, advice).wrap());
+        content = content.child(body(k, advice.into_owned()).wrap());
     }
     let mut actions = row().gap(8.0).pt(4.0);
     if sign_in && app.account != Account::SigningIn {
@@ -575,6 +604,17 @@ fn failure(app: &App, k: &Kit, error: &Error) -> El {
             "Sign in with Google",
             Message::SignIn,
         ));
+    }
+    if let Error::AwsLogin(profile) = error {
+        actions = actions.child(if app.aws_login.is_some() {
+            button(None, "Cancel", ButtonVariant::Neutral)
+                .on_press(on(Message::CancelAwsSignIn))
+                .build(k)
+                .key("cancel-aws-sign-in")
+        } else {
+            let message = Message::AwsSignIn(profile.clone());
+            primary(k, Some(&icon::KEY), "Sign in with AWS", message)
+        });
     }
     centered(
         content
@@ -707,12 +747,13 @@ fn menu(app: &App, k: &Kit, table: El, layer: &mut Vec<El>) -> El {
                 .separator();
         }
         menu = menu.item(
-            MenuItem::new("Copy gs:// path")
-                .icon(&icon::COPY)
-                .on_select_tx(choose(Message::Copy(format!(
-                    "gs://{}/{name}",
-                    here.bucket
-                )))),
+            MenuItem::new(if here.root.starts_with("s3") {
+                "Copy s3:// path"
+            } else {
+                "Copy gs:// path"
+            })
+            .icon(&icon::COPY)
+            .on_select_tx(choose(Message::Copy(format!("{}/{name}", here.root)))),
         );
         if !object.has_thumbnail() {
             menu = menu.item(
@@ -884,7 +925,7 @@ fn delete_button(app: &App, k: &Kit) -> El {
 }
 
 fn details(app: &App, k: &Kit, object: &Object) -> El {
-    let bucket = app.here.as_ref().map_or("", |h| h.bucket.as_str());
+    let root = app.here.as_ref().map_or("", |h| h.root.as_str());
     let file = object.name.rsplit('/').next().unwrap_or(&object.name);
 
     let stage = col()
@@ -917,7 +958,7 @@ fn details(app: &App, k: &Kit, object: &Object) -> El {
         .child(stage)
         .child(heading(k, file).wrap_anywhere().selectable(true));
 
-    if let Some(connection) = app.store.get(bucket)
+    if let Some(connection) = app.connection()
         && let Some(url) = connection.cdn_url(&object.name)
     {
         let label = connection.cdn_label(&object.name).unwrap_or_default();
@@ -993,14 +1034,20 @@ fn details(app: &App, k: &Kit, object: &Object) -> El {
     if let Loading::Ready(t) = &app.thumbnail {
         facts = facts.child(fact("Pixels", format!("{} × {}", t.width, t.height)));
     }
+    // S3 listings don't tell the type.
+    if app
+        .connection()
+        .is_some_and(|c| c.provider == Provider::Gcp)
+    {
+        facts = facts.child(fact("Type", or_dash(&object.content_type)));
+    }
     facts = facts
-        .child(fact("Type", or_dash(&object.content_type)))
         .child(fact(
             "Updated",
             format!("{} UTC", format::timestamp(&object.updated)),
         ))
         .child(fact("Storage", or_dash(&object.storage_class)))
-        .child(fact("Path", format!("gs://{bucket}/{}", object.name)));
+        .child(fact("Path", format!("{root}/{}", object.name)));
     content
         .child(actions)
         .child(facts)
@@ -1197,23 +1244,23 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
     };
     match modal {
         Modal::Connect(form) => {
-            let title = if form.editing {
+            let title = if form.editing.is_some() {
                 "Bucket settings"
             } else {
                 "Add a bucket"
             };
-            let label = match (form.busy, form.editing) {
+            let label = match (form.busy, form.editing.is_some()) {
                 (true, _) => "Checking access…",
                 (_, true) => "Save",
                 _ => "Connect",
             };
             let mut buttons = Vec::new();
-            if form.editing {
+            if let Some(bucket) = &form.editing {
                 buttons.push(action(
                     k,
                     &icon::TRASH,
                     "Remove",
-                    Message::AskRemove(form.bucket.text.clone()),
+                    Message::AskRemove(bucket.clone()),
                 ));
                 buttons.push(el().grow(1.0));
             }
@@ -1221,7 +1268,15 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
             buttons.push(confirm(label, false, !form.busy, Message::SubmitForm));
             dialog("connect", title.into())
                 .child(connect_form(k, form))
-                .footer(footer(buttons))
+                .footer(match &form.error {
+                    // Next to the buttons, as the fields can scroll.
+                    Some(error) => col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(body(k, error.clone()).color(k.c.danger.fg).wrap_anywhere())
+                        .child(footer(buttons)),
+                    None => footer(buttons),
+                })
                 .build(k, layer);
         }
         Modal::Remove { bucket } => dialog("remove", "Remove this bucket from the app?".into())
@@ -1229,8 +1284,9 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
                 body(
                     k,
                     format!(
-                        "{bucket} is removed from the list on this computer. Files in the \
-                         bucket are not touched."
+                        "{} is removed from the list on this computer. Files in the \
+                         bucket are not touched.",
+                        app.store.get(bucket).map_or(bucket, |c| &c.bucket)
                     ),
                 )
                 .wrap(),
@@ -1243,17 +1299,18 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
         Modal::Share(picked) => {
             let mut list = col().w_full().gap(8.0);
             for c in &app.store.items {
-                let bucket = c.bucket.clone();
-                let ticked = picked.contains(&c.bucket);
+                let bucket = c.id();
+                let ticked = picked.contains(&bucket);
+                let key = format!("share-{bucket}");
                 list = list.child(
                     Checkbox::new(ticked)
                         .label(c.title())
-                        .description(c.bucket.clone())
+                        .description(c.root())
                         .on_toggle_tx(move |app: &mut App, tx| {
                             send(app, Message::ShareToggle(bucket.clone(), !ticked), tx);
                         })
                         .build(k)
-                        .key(format!("share-{}", c.bucket)),
+                        .key(key),
                 );
             }
             dialog("share", "Create a setup file".into())
@@ -1274,7 +1331,8 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
                             muted(
                                 k,
                                 "It holds no passwords or keys. Each person signs in with their \
-                                 own Google account, which needs access to the buckets.",
+                                 own Google account or AWS profile, which needs access to the \
+                                 buckets.",
                             )
                             .wrap(),
                         ),
@@ -1304,7 +1362,7 @@ fn dialogs(app: &App, k: &Kit, layer: &mut Vec<El>) {
                 col()
                     .w_full()
                     .gap(12.0)
-                    .child(body(k, format!("To {target}")).wrap_anywhere())
+                    .child(body(k, format!("To {}", target.uri())).wrap_anywhere())
                     .child(name_list(k, names, paths.len()))
                     .child(muted(k, "Files that already exist are not replaced.")),
             )
@@ -1382,14 +1440,14 @@ fn connect_form(k: &Kit, form: &ConnectForm) -> El {
             _ => None,
         }
     }
-    let field = |label: &str, input: TextInput, help: Option<String>, error: Option<String>| {
+    let field = |label: &str, input: TextInput, help: Option<String>| {
         let input = input
             .on_change(on(Message::FormEdited))
             .on_submit(on(Message::SubmitForm))
             .label(label)
             .build(k)
             .w_full();
-        let mut field = Field::new().label(label).control(input).error_opt(error);
+        let mut field = Field::new().label(label).control(input);
         if let Some(help) = help {
             field = field.suffix(help);
         }
@@ -1402,23 +1460,72 @@ fn connect_form(k: &Kit, form: &ConnectForm) -> El {
         ),
         _ => "Leave empty if this bucket has no CDN.".into(),
     };
+    let fixed = form.editing.is_some();
     let mut bucket = TextInput::new(&form.bucket).placeholder("my-assets");
-    if form.editing {
+    let mut endpoint = TextInput::new(&form.endpoint).placeholder("https://s3.example.com");
+    if fixed {
         bucket = bucket.disabled(true);
+        endpoint = endpoint.disabled(true);
     } else {
         bucket = bucket.on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.bucket));
+        endpoint = endpoint.on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.endpoint));
     }
-    col()
-        .w_full()
-        .gap(16.0)
-        .child(field("Bucket name", bucket, None, None))
+    // The scroll area would cut the first outline.
+    let mut fields = col().w_full().gap(16.0).pt(2.0);
+    if fixed {
+        fields = fields.child(muted(k, form.provider.name()));
+    } else {
+        let picked = Provider::ALL.iter().position(|p| *p == form.provider);
+        fields = fields.child(
+            SegmentedControl::new(&Provider::ALL.map(Provider::name), picked)
+                .key("provider")
+                .label("Provider")
+                .width(None)
+                .on_pick(|app: &mut App, i, tx| {
+                    send(app, Message::PickProvider(Provider::ALL[i]), tx);
+                })
+                .build(k),
+        );
+    }
+    fields = fields.child(field("Bucket name", bucket, None));
+    if form.provider == Provider::S3 {
+        fields = fields.child(field("Endpoint", endpoint, None));
+    }
+    if form.provider != Provider::Gcp {
+        let found = if form.profiles.is_empty() {
+            "None found on this computer. Create one with: aws configure".to_owned()
+        } else {
+            let shown = form.profiles.iter().take(6).cloned().collect::<Vec<_>>();
+            let more = if form.profiles.len() > 6 { ", …" } else { "" };
+            format!("Found on this computer: {}{more}", shown.join(", "))
+        };
+        fields = fields
+            .child(field(
+                "AWS profile (holds the access key)",
+                TextInput::new(&form.profile)
+                    .placeholder(aws::DEFAULT_PROFILE)
+                    .on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.profile)),
+                Some(found),
+            ))
+            .child(field(
+                "Region (optional)",
+                TextInput::new(&form.region)
+                    .placeholder(if form.provider == Provider::Aws {
+                        "Found automatically"
+                    } else {
+                        "us-east-1"
+                    })
+                    .on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.region)),
+                None,
+            ));
+    }
+    fields
         .child(field(
             "CDN address (optional)",
             TextInput::new(&form.cdn)
                 .placeholder("cdn.example.com")
                 .on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.cdn)),
             Some(example),
-            None,
         ))
         .child(field(
             "Display name (optional)",
@@ -1426,7 +1533,6 @@ fn connect_form(k: &Kit, form: &ConnectForm) -> El {
                 .placeholder("Product images")
                 .on_edit_opt(|app: &mut App| edit(app).map(|f| &mut f.label)),
             None,
-            form.error.clone(),
         ))
 }
 
@@ -1500,7 +1606,7 @@ fn delete_dialog(
     let mut content = col()
         .w_full()
         .gap(12.0)
-        .child(body(k, format!("From {}", d.bucket)).wrap_anywhere())
+        .child(body(k, format!("From {}", d.root)).wrap_anywhere())
         .child(name_list(k, d.picked.iter().cloned(), d.picked.len()))
         .child(body(k, recovery).wrap().color(if permanent {
             k.c.danger.fg

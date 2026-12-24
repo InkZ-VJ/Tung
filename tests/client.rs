@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use bucket_gui::auth::Auth;
-use bucket_gui::gcs::{Client, Error, Outcome, Preview};
+use bucket_gui::gcs::Client;
+use bucket_gui::storage::{Error, Outcome, Preview};
 use fake_gcs::Fake;
 use serde_json::json;
 
@@ -119,9 +120,7 @@ async fn round_trips_awkward_names() {
         let got = client.download("b", object, &dest, true, |_| {}).await;
         assert_eq!(got, Ok(Outcome::Done), "{name}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"{}");
-        let report = client
-            .delete("b", vec![(name.into(), object.generation)], |_| {})
-            .await;
+        let report = client.delete("b", vec![object.clone()], |_| {}).await;
         assert_eq!(report.deleted, 1);
         assert!(fake.get("b", name).is_none());
     }
@@ -189,8 +188,7 @@ async fn delete_keeps_objects_replaced_since_listing() {
     fake.put("b", "z", "text/plain", "1");
     let listed = client.list_all("b", "").await.unwrap();
     fake.put("b", "z", "text/plain", "newer");
-    let targets = listed.into_iter().map(|o| (o.name, o.generation)).collect();
-    let report = client.delete("b", targets, |_| {}).await;
+    let report = client.delete("b", listed, |_| {}).await;
     assert_eq!((report.deleted, report.failed.len()), (1, 1));
     assert_eq!(fake.get("b", "z").unwrap().data, "newer");
 }

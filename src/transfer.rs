@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::connections;
-use crate::gcs::{Client, Object, Outcome, Result};
+use crate::storage::{Client, Object, Outcome, Result};
 use futures::{SinkExt, Stream};
 
 pub const CONCURRENCY: usize = 4;
@@ -19,7 +19,10 @@ pub enum Kind {
 
 #[derive(Debug, Clone)]
 pub struct Job {
+    /// The connection's id.
     pub bucket: String,
+    /// `gs://bucket`, for display.
+    pub root: String,
     pub kind: Kind,
     pub total: u64,
     pub overwrite: bool,
@@ -33,7 +36,7 @@ impl Job {
     /// Where the data ends up, for display.
     pub fn target(&self) -> String {
         match &self.kind {
-            Kind::Upload { name, .. } => format!("gs://{}/{name}", self.bucket),
+            Kind::Upload { name, .. } => format!("{}/{name}", self.root),
             Kind::Download { dest, .. } => dest.display().to_string(),
         }
     }
@@ -53,14 +56,10 @@ pub fn run(client: Client, job: Job) -> impl Stream<Item = Event> {
         let work = async {
             match &job.kind {
                 Kind::Upload { source, name } => {
-                    client
-                        .upload(&job.bucket, name, source, job.overwrite, progress)
-                        .await
+                    client.upload(name, source, job.overwrite, progress).await
                 }
                 Kind::Download { object, dest } => {
-                    client
-                        .download(&job.bucket, object, dest, job.overwrite, progress)
-                        .await
+                    client.download(object, dest, job.overwrite, progress).await
                 }
             }
         };
