@@ -12,8 +12,9 @@ their Google account through the gcloud CLI, or use an AWS profile. Each bucket 
 brew install --cask inkz-vj/tap/tung
 ```
 
-The app is not notarized, so the first time it opens macOS asks whether to trust it. If it is
-blocked, allow it in System Settings > Privacy & Security.
+The app is not notarized by Apple. The cask removes the download quarantine after installing, so
+macOS opens it without the "Apple could not verify" warning. A copy downloaded by hand from the
+releases page is still blocked until it is allowed in System Settings > Privacy & Security.
 
 ## Give someone access: Google Cloud
 

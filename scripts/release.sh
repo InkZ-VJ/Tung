@@ -53,6 +53,11 @@ cask "tung" do
 
   app "Tung.app"
 
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Tung.app"],
+                          writable_paths: ["Tung.app"], writable_base: :appdir
+  end
+
   zap trash: "~/Library/Application Support/bucket-gui"
 end
 RUBY
