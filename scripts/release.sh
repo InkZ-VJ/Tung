@@ -45,7 +45,7 @@ cask "tung" do
   desc "Browse Google Cloud Storage and S3 buckets"
   homepage "https://github.com/$repo"
 
-  depends_on macos: ">= :big_sur"
+  depends_on macos: :big_sur
 
   app "Tung.app"
 
