@@ -2,7 +2,8 @@
 # Publishes the version in Cargo.toml: a GitHub release with Tung.zip for
 # Apple silicon and Intel, then the matching cask in the Homebrew tap.
 # Run on macOS from a pushed main, logged in with `gh auth login`.
-# Running it again for the same version replaces the zip and the cask.
+# Running it again for a released version keeps its zip, so downloads keep
+# matching their checksum, and only rewrites the cask.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,21 +22,24 @@ if [[ $(git rev-parse HEAD) != $(git rev-parse origin/main) ]]; then
   exit 1
 fi
 
-UNIVERSAL=1 INSTALL=0 scripts/bundle-macos.sh
-sha=$(shasum -a 256 dist/Tung.zip | cut -d' ' -f1)
-
-if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-  gh release upload "$tag" dist/Tung.zip --repo "$repo" --clobber
-else
-  gh release create "$tag" dist/Tung.zip --repo "$repo" --target "$(git rev-parse HEAD)" \
-    --title "Tung $version" --generate-notes
-fi
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-gh repo clone "$tap" "$work" -- --quiet
-mkdir -p "$work/Casks"
-cat > "$work/Casks/tung.rb" <<RUBY
+
+if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+  echo "$tag is already released, so its Tung.zip is kept."
+  gh release download "$tag" --repo "$repo" --pattern Tung.zip --dir "$work"
+  zip=$work/Tung.zip
+else
+  UNIVERSAL=1 INSTALL=0 scripts/bundle-macos.sh
+  zip=dist/Tung.zip
+  gh release create "$tag" "$zip" --repo "$repo" --target "$(git rev-parse HEAD)" \
+    --title "Tung $version" --generate-notes
+fi
+sha=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+
+gh repo clone "$tap" "$work/tap" -- --quiet
+mkdir -p "$work/tap/Casks"
+cat > "$work/tap/Casks/tung.rb" <<RUBY
 cask "tung" do
   version "$version"
   sha256 "$sha"
@@ -45,19 +49,19 @@ cask "tung" do
   desc "Browse Google Cloud Storage and S3 buckets"
   homepage "https://github.com/$repo"
 
-  depends_on macos: :big_sur
+  depends_on :macos
 
   app "Tung.app"
 
   zap trash: "~/Library/Application Support/bucket-gui"
 end
 RUBY
-git -C "$work" add Casks/tung.rb
-if git -C "$work" diff --cached --quiet; then
+git -C "$work/tap" add Casks/tung.rb
+if git -C "$work/tap" diff --cached --quiet; then
   echo "The cask is already at $version."
 else
-  git -C "$work" -c user.name="$(git config user.name)" -c user.email="$(git config user.email)" \
+  git -C "$work/tap" -c user.name="$(git config user.name)" -c user.email="$(git config user.email)" \
     commit --quiet -m "tung $version"
-  git -C "$work" push --quiet origin HEAD:main
+  git -C "$work/tap" push --quiet origin HEAD:main
 fi
 echo "Released $tag. Install it with: brew install --cask inkz-vj/tap/tung"
