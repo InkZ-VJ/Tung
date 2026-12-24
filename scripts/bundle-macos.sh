@@ -20,10 +20,13 @@ rm -rf "$app" dist/Tung.zip
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 if [[ ${UNIVERSAL:-0} == 1 ]]; then
+  # Targets go into rustup's toolchain, so build with it even if another Rust is first on PATH.
+  rustup_cargo=$(rustup which cargo)
+  rustup_rustc=$(rustup which rustc)
   binaries=()
   for triple in aarch64-apple-darwin x86_64-apple-darwin; do
     rustup target add "$triple"
-    cargo build --release --locked --bin bucket-gui --target "$triple"
+    RUSTC=$rustup_rustc "$rustup_cargo" build --release --locked --bin bucket-gui --target "$triple"
     binaries+=("$target_dir/$triple/release/bucket-gui")
   done
   lipo -create -output "$app/Contents/MacOS/bucket-gui" "${binaries[@]}"
